@@ -1,0 +1,742 @@
+<?php
+declare(strict_types=1);
+
+require_once __DIR__ . '/../src/db.php';
+require_once __DIR__ . '/../src/session_handler.php';
+require_once __DIR__ . '/../src/security.php';
+require_once __DIR__ . '/../src/storage.php';
+require_once __DIR__ . '/../src/payments.php';
+
+date_default_timezone_set('Asia/Manila');
+header('X-Content-Type-Options: nosniff');
+header('Referrer-Policy: strict-origin-when-cross-origin');
+header('X-Frame-Options: DENY');
+header('Cache-Control: no-store');
+
+$method = strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET');
+$path = parse_url($_SERVER['REQUEST_URI'] ?? '/api', PHP_URL_PATH) ?: '/api';
+$path = preg_replace('#^/api#', '', $path) ?: '/';
+$path = '/' . trim($path, '/');
+if ($path === '//') $path = '/';
+
+function expire_holds(PDO $pdo): int
+{
+    $pdo->beginTransaction();
+    try {
+        $stmt = $pdo->prepare("UPDATE reservations SET status='Cancelled', cancelled_at=NOW(), updated_at=NOW() WHERE status='On Hold' AND expires_at IS NOT NULL AND expires_at < NOW() RETURNING id");
+        $stmt->execute();
+        $ids = $stmt->fetchAll(PDO::FETCH_COLUMN);
+        foreach ($ids as $reservationId) {
+            log_reservation_status($pdo, (string)$reservationId, 'On Hold', 'Cancelled', null, 'On Hold expired after 24 hours.');
+        }
+        $pdo->commit();
+        return count($ids);
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        throw $e;
+    }
+}
+
+function photo_url(string $path): string
+{
+    if (preg_match('#^https?://#i', $path)) return $path;
+    $base = rtrim((string)getenv('SUPABASE_URL'), '/');
+    return $base . '/storage/v1/object/public/listing-photos/' . implode('/', array_map('rawurlencode', explode('/', $path)));
+}
+
+function listing_base_sql(): string
+{
+    return "SELECT l.id, l.host_id, l.title, l.property_type, l.description, l.street, l.barangay, l.city,
+                   l.monthly_rent, l.max_guests, l.bedrooms, l.bathrooms, l.status, l.is_featured, l.created_at,
+                   u.full_name AS host_name, u.verification_status AS host_verification,
+                   COALESCE(rv.avg_rating, 0)::numeric(2,1) AS rating, COALESCE(rv.review_count, 0)::int AS review_count,
+                   av.is_booked_now, av.available_again, av.booked_ranges,
+                   (SELECT storage_path FROM listing_photos p WHERE p.listing_id=l.id ORDER BY p.is_cover DESC, p.sort_order LIMIT 1) AS cover_path
+            FROM listings l
+            INNER JOIN users u ON u.id=l.host_id
+            LEFT JOIN (SELECT listing_id, AVG(rating) AS avg_rating, COUNT(*) AS review_count FROM reviews GROUP BY listing_id) rv ON rv.listing_id=l.id
+            LEFT JOIN listing_availability av ON av.listing_id=l.id";
+}
+
+function listing_shape(array $row): array
+{
+    $ranges = $row['booked_ranges'] ?? '[]';
+    if (is_string($ranges)) $ranges = json_decode($ranges, true) ?: [];
+    $cover = $row['cover_path'] ?? null;
+    return [
+        'id' => $row['id'], 'host_id' => $row['host_id'], 'title' => $row['title'],
+        'property_type' => $row['property_type'], 'description' => $row['description'],
+        'street' => $row['street'], 'barangay' => $row['barangay'], 'city' => $row['city'],
+        'monthly_rent' => (float)$row['monthly_rent'], 'max_guests' => (int)$row['max_guests'],
+        'bedrooms' => (int)$row['bedrooms'], 'bathrooms' => (int)$row['bathrooms'],
+        'host_name' => $row['host_name'], 'host_verified' => $row['host_verification'] === 'Verified',
+        'rating' => (float)$row['rating'], 'review_count' => (int)$row['review_count'],
+        'cover_url' => $cover ? photo_url((string)$cover) : '',
+        'availability' => [
+            'status' => !empty($row['is_booked_now']) ? 'Booked' : 'Available',
+            'available_again' => $row['available_again'] ? (string)$row['available_again'] : null,
+            'booked_ranges' => $ranges,
+        ],
+        'is_featured' => (bool)$row['is_featured'], 'created_at' => $row['created_at'],
+    ];
+}
+
+function fetch_listing(PDO $pdo, string $id, bool $allowNonPublished = false): ?array
+{
+    $sql = listing_base_sql() . ' WHERE l.id=:id' . ($allowNonPublished ? '' : " AND l.status='Published'");
+    $stmt = $pdo->prepare($sql);
+    $stmt->execute(['id' => $id]);
+    $row = $stmt->fetch();
+    if (!$row) return null;
+    $listing = listing_shape($row);
+
+    $photos = $pdo->prepare('SELECT storage_path, alt_text, sort_order FROM listing_photos WHERE listing_id=:id ORDER BY is_cover DESC, sort_order');
+    $photos->execute(['id' => $id]);
+    $listing['photos'] = array_map(static fn(array $p): array => [
+        'url' => photo_url((string)$p['storage_path']), 'alt' => $p['alt_text'], 'sort_order' => (int)$p['sort_order'],
+    ], $photos->fetchAll());
+
+    $amenities = $pdo->prepare('SELECT a.id, a.name, a.icon, a.category FROM listing_amenities la INNER JOIN amenities a ON a.id=la.amenity_id WHERE la.listing_id=:id ORDER BY a.category, a.name');
+    $amenities->execute(['id' => $id]);
+    $listing['amenities'] = $amenities->fetchAll();
+
+    $reviews = $pdo->prepare('SELECT r.id, r.rating, r.title, r.body, r.created_at, u.full_name AS renter_name FROM reviews r INNER JOIN users u ON u.id=r.renter_id WHERE r.listing_id=:id ORDER BY r.created_at DESC LIMIT 30');
+    $reviews->execute(['id' => $id]);
+    $listing['reviews'] = $reviews->fetchAll();
+    return $listing;
+}
+
+function require_json_method(string $expected, string $actual): void
+{
+    if ($actual !== $expected) json_response(['error' => 'Method not allowed.'], 405);
+}
+
+function set_login_session(array $user): void
+{
+    session_regenerate_id(true);
+    $_SESSION['user'] = $user;
+    $_SESSION['csrf'] = bin2hex(random_bytes(32));
+}
+
+function api_reservation_row(PDO $pdo, string $id): ?array
+{
+    $stmt = $pdo->prepare("SELECT r.*, l.title AS listing_title, l.street, l.barangay, l.monthly_rent AS current_monthly_rent,
+                                  h.full_name AS host_name, h.email AS host_email, h.phone AS host_phone,
+                                  u.full_name AS renter_name, u.email AS renter_email, u.phone AS renter_phone
+                           FROM reservations r
+                           INNER JOIN listings l ON l.id=r.listing_id
+                           INNER JOIN users h ON h.id=r.host_id
+                           INNER JOIN users u ON u.id=r.renter_id
+                           WHERE r.id=:id");
+    $stmt->execute(['id' => $id]);
+    $result = $stmt->fetch();
+    return $result ?: null;
+}
+
+try {
+    // Health is deliberately independent of session initialization.
+    if ($path === '/health' && $method === 'GET') {
+        $pdoPgsqlAvailable = extension_loaded('pdo_pgsql');
+        $curlAvailable = function_exists('curl_init');
+        if (!$pdoPgsqlAvailable) {
+            json_response([
+                'ok' => false,
+                'service' => 'BOARDz PHP API',
+                'php' => PHP_VERSION,
+                'pdo_pgsql' => false,
+                'curl' => $curlAvailable,
+                'database' => 'not_checked',
+                'error' => 'The PHP pdo_pgsql extension is missing from this runtime.',
+            ], 503);
+        }
+        $pdo = db();
+        $probe = $pdo->prepare('SELECT 1');
+        $probe->execute();
+        $probe->fetchColumn();
+        $schemaCheck = $pdo->prepare("SELECT to_regclass('public.php_sessions') IS NOT NULL AND to_regclass('public.reservations') IS NOT NULL");
+        $schemaCheck->execute();
+        $tablesRaw = $schemaCheck->fetchColumn();
+        $tables = $tablesRaw === true || $tablesRaw === 't' || $tablesRaw === '1';
+        json_response([
+            'ok' => true,
+            'service' => 'BOARDz PHP API',
+            'php' => PHP_VERSION,
+            'pdo_pgsql' => extension_loaded('pdo_pgsql'),
+            'curl' => $curlAvailable,
+            'database' => 'connected',
+            'schema_ready' => (bool)$tables,
+            'storage_ready' => $curlAvailable && (getenv('SUPABASE_URL') ?: '') !== '' && (getenv('SUPABASE_SERVICE_ROLE_KEY') ?: '') !== '',
+            'pooler' => 'Configure DB_HOST/DB_PORT/DB_USER for Supabase session mode (5432).',
+            'time' => date(DATE_ATOM),
+        ]);
+    }
+
+    if ($path === '/cron/cleanup' && $method === 'GET') {
+        $secret = (string)(getenv('CRON_SECRET') ?: '');
+        $provided = (string)($_SERVER['HTTP_X_CRON_SECRET'] ?? '');
+        $authHeader = (string)($_SERVER['HTTP_AUTHORIZATION'] ?? '');
+        if ($secret === '' || (!hash_equals($secret, $provided) && !hash_equals('Bearer ' . $secret, $authHeader))) {
+            json_response(['error' => 'Forbidden.'], 403);
+        }
+        $pdo = db();
+        $expired = expire_holds($pdo);
+        $sessionCleanup = $pdo->prepare('DELETE FROM php_sessions WHERE expires_at < NOW()');
+        $sessionCleanup->execute();
+        $sessions = $sessionCleanup->rowCount();
+        $attemptCleanup = $pdo->prepare("DELETE FROM login_attempts WHERE last_attempt_at < NOW() - INTERVAL '90 days'");
+        $attemptCleanup->execute();
+        $attempts = $attemptCleanup->rowCount();
+        json_response(['ok' => true, 'expired_holds' => $expired, 'deleted_sessions' => $sessions, 'deleted_login_attempts' => $attempts]);
+    }
+
+    $pdo = db();
+    start_boardz_session($pdo);
+
+    if ($path === '/auth/csrf' && $method === 'GET') {
+        json_response(['csrf' => csrf_token(), 'user' => current_user($pdo)]);
+    }
+    if ($path === '/auth/me' && $method === 'GET') {
+        json_response(['user' => current_user($pdo), 'csrf' => csrf_token()]);
+    }
+
+    if ($path === '/auth/register' && $method === 'POST') {
+        require_csrf();
+        $data = request_data();
+        $name = trim((string)($data['full_name'] ?? ''));
+        $email = strtolower(trim((string)($data['email'] ?? '')));
+        $phone = trim((string)($data['phone'] ?? ''));
+        $password = (string)($data['password'] ?? '');
+        $idType = (string)($data['id_type'] ?? '');
+        $idNumber = trim((string)($data['id_number'] ?? ''));
+        $role = (string)($data['account_type'] ?? 'renter');
+        $allowedIds = ['PhilSys', "Driver's License", 'Passport', 'UMID', 'SSS', "Voter's", 'PRC'];
+        if (text_length($name) < 2 || text_length($name) > 120) throw new InvalidArgumentException('Enter your full name.');
+        if (!filter_var($email, FILTER_VALIDATE_EMAIL)) throw new InvalidArgumentException('Enter a valid email address.');
+        if (!validate_phone($phone)) throw new InvalidArgumentException('Use a Philippine mobile number in 09XXXXXXXXX format.');
+        if (strlen($password) < 10) throw new InvalidArgumentException('Password must contain at least 10 characters.');
+        if (!in_array($idType, $allowedIds, true) || $idNumber === '') throw new InvalidArgumentException('Select an accepted ID type and enter its number.');
+        if (!in_array($role, ['renter','host'], true)) $role = 'renter';
+        $totalIdBytes = (int)($_FILES['id_photo']['size'] ?? 0) + (int)($_FILES['selfie_photo']['size'] ?? 0);
+        if ($totalIdBytes > (int)(3.5 * 1024 * 1024)) throw new InvalidArgumentException('The ID photo and selfie must total 3.5 MB or less per request (each file may be up to 3 MB).');
+        [$idPhoto, $selfiePhoto] = upload_image_batch([
+            ['file' => $_FILES['id_photo'] ?? [], 'folder' => 'ids'],
+            ['file' => $_FILES['selfie_photo'] ?? [], 'folder' => 'selfies'],
+        ], 'id-verifications');
+        $pdo->beginTransaction();
+        try {
+            $userId = new_id($pdo, 'user');
+            $stmt = $pdo->prepare('INSERT INTO users (id, full_name, email, phone, password_hash, role, verification_status) VALUES (:id,:name,:email,:phone,:hash,:role,\'Pending Verification\')');
+            $stmt->execute(['id'=>$userId,'name'=>$name,'email'=>$email,'phone'=>$phone,'hash'=>password_hash($password, PASSWORD_DEFAULT),'role'=>$role]);
+            $verificationId = new_id($pdo, 'verification');
+            $v = $pdo->prepare('INSERT INTO id_verifications (id,user_id,id_type,id_number,id_photo_path,selfie_photo_path) VALUES (:id,:user,:type,:number,:photo,:selfie)');
+            $v->execute(['id'=>$verificationId,'user'=>$userId,'type'=>$idType,'number'=>$idNumber,'photo'=>$idPhoto,'selfie'=>$selfiePhoto]);
+            $pdo->commit();
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            delete_storage_object('id-verifications', $idPhoto);
+            delete_storage_object('id-verifications', $selfiePhoto);
+            if ($e instanceof PDOException && $e->getCode() === '23505') throw new InvalidArgumentException('That email or ID number is already registered.');
+            throw $e;
+        }
+        $user = ['id'=>$userId,'full_name'=>$name,'email'=>$email,'phone'=>$phone,'role'=>$role,'verification_status'=>'Pending Verification'];
+        set_login_session($user);
+        json_response(['user'=>$user,'csrf'=>csrf_token(),'message'=>'Account created. Your ID verification is pending admin review.'], 201);
+    }
+
+    if ($path === '/auth/login' && $method === 'POST') {
+        require_csrf();
+        $data = request_data();
+        $email = strtolower(trim((string)($data['email'] ?? '')));
+        $password = (string)($data['password'] ?? '');
+        if (!filter_var($email, FILTER_VALIDATE_EMAIL) || $password === '') throw new InvalidArgumentException('Enter your email and password.');
+        $attempt = $pdo->prepare('SELECT failed_attempts, locked_until FROM login_attempts WHERE email=:email');
+        $attempt->execute(['email'=>$email]);
+        $lock = $attempt->fetch();
+        if ($lock && $lock['locked_until'] && strtotime((string)$lock['locked_until']) > time()) json_response(['error'=>'Too many failed attempts. Try again after the lockout period.'], 429);
+        $stmt = $pdo->prepare('SELECT id,full_name,email,phone,password_hash,role,verification_status,is_active FROM users WHERE email=:email');
+        $stmt->execute(['email'=>$email]);
+        $userRow = $stmt->fetch();
+        if (!$userRow || !$userRow['is_active'] || !password_verify($password, (string)$userRow['password_hash'])) {
+            $pdo->prepare("INSERT INTO login_attempts(email,failed_attempts,last_attempt_at) VALUES(:email,1,NOW()) ON CONFLICT(email) DO UPDATE SET failed_attempts=LEAST(5,login_attempts.failed_attempts+1), locked_until=CASE WHEN login_attempts.failed_attempts+1>=5 THEN NOW()+INTERVAL '15 minutes' ELSE NULL END,last_attempt_at=NOW()")
+                ->execute(['email'=>$email]);
+            json_response(['error'=>'Email or password is incorrect.'], 401);
+        }
+        $pdo->prepare('INSERT INTO login_attempts(email,failed_attempts,locked_until,last_attempt_at) VALUES(:email,0,NULL,NOW()) ON CONFLICT(email) DO UPDATE SET failed_attempts=0,locked_until=NULL,last_attempt_at=NOW()')->execute(['email'=>$email]);
+        unset($userRow['password_hash'], $userRow['is_active']);
+        set_login_session($userRow);
+        json_response(['user'=>$userRow,'csrf'=>csrf_token(),'message'=>'Welcome back.']);
+    }
+
+    if ($path === '/auth/logout' && $method === 'POST') {
+        require_csrf();
+        $_SESSION = [];
+        session_destroy();
+        json_response(['ok'=>true]);
+    }
+
+    if ($path === '/listings' && $method === 'GET') {
+        expire_holds($pdo); // Lazy safety net for On Hold expiry.
+        $q = trim((string)($_GET['q'] ?? ''));
+        $type = trim((string)($_GET['type'] ?? ''));
+        $barangay = trim((string)($_GET['barangay'] ?? ''));
+        $maxPrice = (float)($_GET['max_price'] ?? 9999999);
+        $minPrice = max(0, (float)($_GET['min_price'] ?? 0));
+        $rating = max(0, min(5, (float)($_GET['rating'] ?? 0)));
+        $guests = max(1, (int)($_GET['guests'] ?? 1));
+        $checkIn = trim((string)($_GET['check_in'] ?? ''));
+        $checkOut = trim((string)($_GET['check_out'] ?? ''));
+        $sort = (string)($_GET['sort'] ?? 'recommended');
+        $sortSql = match ($sort) {
+            'price_asc' => 'l.monthly_rent ASC, l.created_at DESC',
+            'price_desc' => 'l.monthly_rent DESC, l.created_at DESC',
+            'top_rated' => 'rating DESC, review_count DESC, l.created_at DESC',
+            'newest' => 'l.created_at DESC',
+            default => 'l.is_featured DESC, rating DESC, l.created_at DESC',
+        };
+        $page = max(1, (int)($_GET['page'] ?? 1));
+        $limit = min(24, max(6, (int)($_GET['limit'] ?? 12)));
+        $where = ["l.status='Published'", 'l.monthly_rent BETWEEN :min_price AND :max_price', 'l.max_guests >= :guests', 'COALESCE(rv.avg_rating,0) >= :rating'];
+        $params = ['min_price'=>$minPrice,'max_price'=>$maxPrice,'guests'=>$guests,'rating'=>$rating];
+        if ($q !== '') { $where[] = '(l.title ILIKE :q_title OR l.barangay ILIKE :q_barangay OR l.street ILIKE :q_street OR l.description ILIKE :q_description)'; $params['q_title']='%'.$q.'%'; $params['q_barangay']='%'.$q.'%'; $params['q_street']='%'.$q.'%'; $params['q_description']='%'.$q.'%'; }
+        if (($_GET['verified_host'] ?? '') === '1') { $where[] = "u.verification_status='Verified'"; }
+        if ($type !== '' && $type !== 'all') { $where[]='l.property_type=:type'; $params['type']=$type; }
+        if ($barangay !== '' && $barangay !== 'all') { $where[]='l.barangay=:barangay'; $params['barangay']=$barangay; }
+        $amenityRaw = trim((string)($_GET['amenities'] ?? ''));
+        if ($amenityRaw !== '') {
+            $amenityIds = array_slice(array_values(array_unique(array_filter(array_map('trim', explode(',', $amenityRaw)), static fn($v) => $v !== '' && strlen($v) <= 80))), 0, 10);
+            foreach ($amenityIds as $i => $amenityId) { $key = 'amenity_' . $i; $where[] = 'EXISTS (SELECT 1 FROM listing_amenities la_filter WHERE la_filter.listing_id=l.id AND la_filter.amenity_id=:' . $key . ')'; $params[$key] = $amenityId; }
+        }
+        if ($checkIn !== '' && $checkOut !== '' && validate_date($checkIn) && validate_date($checkOut) && $checkOut > $checkIn) {
+            $where[] = "NOT EXISTS (SELECT 1 FROM reservations ar WHERE ar.listing_id=l.id AND ar.status IN ('Confirmed','Reserved','On Hold') AND daterange(ar.start_date,ar.end_date,'[)') && daterange(CAST(:check_in AS date),CAST(:check_out AS date),'[)'))";
+            $params['check_in']=$checkIn; $params['check_out']=$checkOut;
+        }
+        $base = listing_base_sql() . ' WHERE ' . implode(' AND ', $where);
+        $count = $pdo->prepare('SELECT COUNT(*) FROM (' . $base . ') found');
+        $count->execute($params);
+        $total = (int)$count->fetchColumn();
+        $query = $pdo->prepare($base . ' ORDER BY ' . $sortSql . ' LIMIT :limit OFFSET :offset');
+        foreach ($params as $key=>$value) $query->bindValue(':' . $key, $value);
+        $query->bindValue(':limit', $limit, PDO::PARAM_INT);
+        $query->bindValue(':offset', ($page-1)*$limit, PDO::PARAM_INT);
+        $query->execute();
+        $rows = array_map('listing_shape', $query->fetchAll());
+        $viewer = current_user($pdo);
+        if ($viewer && $rows) { $favStmt = $pdo->prepare('SELECT listing_id FROM favorites WHERE user_id=:user'); $favStmt->execute(['user'=>$viewer['id']]); $favIds = array_flip($favStmt->fetchAll(PDO::FETCH_COLUMN)); foreach ($rows as &$row) { $row['is_favorite'] = isset($favIds[$row['id']]); } unset($row); }
+        json_response(['items'=>$rows,'total'=>$total,'page'=>$page,'pages'=>(int)ceil($total/$limit)]);
+    }
+
+    if (preg_match('#^/listings/([A-Za-z0-9_-]+)$#', $path, $m) && $method === 'GET') {
+        expire_holds($pdo);
+        $item = fetch_listing($pdo, $m[1]);
+        if (!$item) json_response(['error'=>'Listing not found.'], 404);
+        $user = current_user($pdo);
+        if ($user) {
+            $fav = $pdo->prepare('SELECT 1 FROM favorites WHERE user_id=:user AND listing_id=:listing');
+            $fav->execute(['user'=>$user['id'],'listing'=>$m[1]]);
+            $item['is_favorite'] = (bool)$fav->fetchColumn();
+        } else $item['is_favorite'] = false;
+        json_response(['item'=>$item]);
+    }
+
+    if ($path === '/listings' && $method === 'POST') {
+        require_csrf();
+        $user = require_verified($pdo, ['host','admin']);
+        $data = request_data();
+        $title = trim((string)($data['title'] ?? ''));
+        $type = (string)($data['property_type'] ?? '');
+        $description = trim((string)($data['description'] ?? ''));
+        $street = trim((string)($data['street'] ?? ''));
+        $barangay = trim((string)($data['barangay'] ?? ''));
+        $rent = (float)($data['monthly_rent'] ?? 0);
+        $allowedTypes = ['Bedspace','Room','Studio','Apartment','House','Condo','Boarding House','Dormitory'];
+        if (text_length($title)<8 || text_length($title)>150 || text_length($description)<20 || text_length($description)>5000 || $street==='' || $barangay==='' || $rent<=0 || !in_array($type,$allowedTypes,true)) throw new InvalidArgumentException('Complete the listing details with a valid property type and monthly rent.');
+        $photoSizes = array_map('intval', (array)($_FILES['photos']['size'] ?? []));
+        if (count(array_filter($photoSizes, static fn($n) => $n > 0)) > 5 || array_sum($photoSizes) > (int)(3.5 * 1024 * 1024)) throw new InvalidArgumentException('Upload up to five JPG/PNG photos, 3 MB maximum each and 3.5 MB combined per request.');
+        $id = null; $stored=[];
+        $pdo->beginTransaction();
+        try {
+            $id = new_id($pdo,'listing');
+            $stmt = $pdo->prepare("INSERT INTO listings(id,host_id,title,property_type,description,street,barangay,monthly_rent,max_guests,bedrooms,bathrooms,status) VALUES(:id,:host,:title,:type,:description,:street,:barangay,:rent,:guests,:bedrooms,:bathrooms,'Published')");
+            $stmt->execute(['id'=>$id,'host'=>$user['id'],'title'=>$title,'type'=>$type,'description'=>$description,'street'=>$street,'barangay'=>$barangay,'rent'=>$rent,'guests'=>max(1,min(30,(int)($data['max_guests']??1))),'bedrooms'=>max(0,min(20,(int)($data['bedrooms']??1))),'bathrooms'=>max(0,min(20,(int)($data['bathrooms']??1)))]);
+            $amenityIds = $data['amenities'] ?? [];
+            if (is_string($amenityIds)) $amenityIds = json_decode($amenityIds,true) ?: [];
+            $link = $pdo->prepare('INSERT INTO listing_amenities(listing_id,amenity_id) SELECT :listing,id FROM amenities WHERE id=:amenity ON CONFLICT DO NOTHING');
+            foreach (array_slice(array_unique(array_filter($amenityIds,'is_string')),0,40) as $amenityId) $link->execute(['listing'=>$id,'amenity'=>$amenityId]);
+            $pdo->commit();
+        } catch (Throwable $e) { if($pdo->inTransaction())$pdo->rollBack(); throw $e; }
+        $photoSpecs = [];
+        foreach (($_FILES['photos']['tmp_name'] ?? []) as $index => $tmp) {
+            if (($tmp ?? '') === '') continue;
+            $photoSpecs[] = [
+                'file' => ['error'=>$_FILES['photos']['error'][$index] ?? UPLOAD_ERR_NO_FILE,'size'=>$_FILES['photos']['size'][$index] ?? 0,'tmp_name'=>$tmp],
+                'folder' => 'listings/' . $id,
+            ];
+        }
+        try {
+            $stored = upload_image_batch($photoSpecs, 'listing-photos');
+            if ($stored !== []) {
+                $pdo->beginTransaction();
+                foreach ($stored as $index => $storedPath) {
+                    $photoId = 'LPH' . substr($id,3) . str_pad((string)($index+1),2,'0',STR_PAD_LEFT);
+                    $pdo->prepare('INSERT INTO listing_photos(id,listing_id,storage_path,alt_text,sort_order,is_cover) VALUES(:id,:listing,:path,:alt,:order,:cover)')
+                        ->execute(['id'=>$photoId,'listing'=>$id,'path'=>$storedPath,'alt'=>$title . ' photo','order'=>$index,'cover'=>$index===0]);
+                }
+                $pdo->commit();
+            }
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            foreach ($stored as $storedPath) delete_storage_object('listing-photos', $storedPath);
+            $pdo->prepare('DELETE FROM listings WHERE id=:id')->execute(['id'=>$id]);
+            throw $e;
+        }
+        json_response(['item'=>fetch_listing($pdo,$id,true),'message'=>'Listing published.'],201);
+    }
+
+    if (preg_match('#^/listings/([A-Za-z0-9_-]+)$#', $path, $m) && $method === 'PATCH') {
+        require_csrf();
+        $user = require_verified($pdo,['host','admin']);
+        $data = request_data();
+        $stmt = $pdo->prepare('SELECT host_id FROM listings WHERE id=:id'); $stmt->execute(['id'=>$m[1]]); $owner=$stmt->fetchColumn();
+        if (!$owner) json_response(['error'=>'Listing not found.'],404);
+        require_owner_or_admin($user,(string)$owner);
+        $title=trim((string)($data['title']??''));$type=(string)($data['property_type']??'');$description=trim((string)($data['description']??''));$street=trim((string)($data['street']??''));$barangay=trim((string)($data['barangay']??''));$rent=(float)($data['monthly_rent']??0);
+        if(text_length($title)<8||text_length($title)>150||text_length($description)<20||text_length($description)>5000||$street===''||$barangay===''||$rent<=0||!in_array($type,['Bedspace','Room','Studio','Apartment','House','Condo','Boarding House','Dormitory'],true))throw new InvalidArgumentException('Complete the listing details with a valid property type and monthly rent.');
+        $stmt=$pdo->prepare('UPDATE listings SET title=:title,property_type=:type,description=:description,street=:street,barangay=:barangay,monthly_rent=:rent,max_guests=:guests,updated_at=NOW() WHERE id=:id');
+        $stmt->execute(['title'=>$title,'type'=>$type,'description'=>$description,'street'=>$street,'barangay'=>$barangay,'rent'=>$rent,'guests'=>max(1,min(30,(int)($data['max_guests']??1))),'id'=>$m[1]]);
+        json_response(['item'=>fetch_listing($pdo,$m[1],true)]);
+    }
+
+    if (preg_match('#^/listings/([A-Za-z0-9_-]+)$#', $path, $m) && $method === 'DELETE') {
+        require_csrf(); $user=require_verified($pdo,['host','admin']);
+        $stmt=$pdo->prepare('SELECT host_id FROM listings WHERE id=:id');$stmt->execute(['id'=>$m[1]]);$owner=$stmt->fetchColumn();
+        if(!$owner)json_response(['error'=>'Listing not found.'],404); require_owner_or_admin($user,(string)$owner);
+        $pdo->prepare("UPDATE listings SET status='Archived',updated_at=NOW() WHERE id=:id")->execute(['id'=>$m[1]]);
+        json_response(['ok'=>true]);
+    }
+
+    if ($path === '/favorites' && $method === 'GET') {
+        $user=require_verified($pdo);
+        expire_holds($pdo);
+        $stmt=$pdo->prepare(listing_base_sql() . ' INNER JOIN favorites f ON f.listing_id=l.id WHERE f.user_id=:user ORDER BY f.created_at DESC');
+        $stmt->execute(['user'=>$user['id']]);
+        json_response(['items'=>array_map('listing_shape',$stmt->fetchAll())]);
+    }
+    if (preg_match('#^/favorites/([A-Za-z0-9_-]+)$#',$path,$m) && $method==='POST') {
+        require_csrf();$user=require_verified($pdo);
+        $stmt=$pdo->prepare('INSERT INTO favorites(user_id,listing_id) VALUES(:user,:listing) ON CONFLICT DO NOTHING');$stmt->execute(['user'=>$user['id'],'listing'=>$m[1]]);
+        json_response(['saved'=>true]);
+    }
+    if (preg_match('#^/favorites/([A-Za-z0-9_-]+)$#',$path,$m) && $method==='DELETE') {
+        require_csrf();$user=require_verified($pdo);
+        $pdo->prepare('DELETE FROM favorites WHERE user_id=:user AND listing_id=:listing')->execute(['user'=>$user['id'],'listing'=>$m[1]]);
+        json_response(['saved'=>false]);
+    }
+
+    if ($path === '/reservations' && $method === 'GET') {
+        expire_holds($pdo); $user=require_user($pdo);
+        $where = $user['role']==='admin' ? 'TRUE' : '(r.renter_id=:uid_renter OR r.host_id=:uid_host)';
+        $stmt=$pdo->prepare("SELECT r.*, l.title AS listing_title,l.street,l.barangay,
+             h.full_name AS host_name,u.full_name AS renter_name,
+             p.id AS payment_id,p.provider,p.status AS payment_status,rc.id AS receipt_id,rc.status AS receipt_status
+             FROM reservations r INNER JOIN listings l ON l.id=r.listing_id
+             INNER JOIN users h ON h.id=r.host_id INNER JOIN users u ON u.id=r.renter_id
+             LEFT JOIN LATERAL (SELECT * FROM payments px WHERE px.reservation_id=r.id ORDER BY px.created_at DESC LIMIT 1) p ON TRUE
+             LEFT JOIN receipts rc ON rc.reservation_id=r.id WHERE $where ORDER BY r.created_at DESC");
+        $stmt->execute($user['role']==='admin'?[]:['uid_renter'=>$user['id'],'uid_host'=>$user['id']]);
+        json_response(['items'=>$stmt->fetchAll()]);
+    }
+
+    if ($path === '/reservations' && $method === 'POST') {
+        require_csrf();$user=require_verified($pdo,['renter','admin']);$data=request_data();
+        $listingId=trim((string)($data['listing_id']??''));$start=trim((string)($data['start_date']??''));$end=trim((string)($data['end_date']??''));$guests=max(1,(int)($data['guests']??1));
+        if($listingId===''||!validate_date($start)||!validate_date($end)||$start<date('Y-m-d')||$end<=$start)throw new InvalidArgumentException('Choose valid future check-in and check-out dates.');
+        $days=(int)((new DateTimeImmutable($start))->diff(new DateTimeImmutable($end))->days);
+        $months=max(1,(int)ceil($days/30));
+        $pdo->beginTransaction();
+        try {
+            $lock=$pdo->prepare("SELECT id,host_id,monthly_rent,max_guests,status FROM listings WHERE id=:id FOR UPDATE");$lock->execute(['id'=>$listingId]);$listing=$lock->fetch();
+            if(!$listing||$listing['status']!=='Published')throw new InvalidArgumentException('This listing is no longer available.');
+            if($listing['host_id']===$user['id'])throw new InvalidArgumentException('You cannot reserve your own listing.');
+            if($guests>(int)$listing['max_guests'])throw new InvalidArgumentException('Guest count exceeds this listing limit.');
+            $overlap=$pdo->prepare("SELECT 1 FROM reservations WHERE listing_id=:listing AND status IN ('Confirmed','Reserved','On Hold') AND daterange(start_date,end_date,'[)') && daterange(CAST(:start AS date),CAST(:end AS date),'[)') LIMIT 1");
+            $overlap->execute(['listing'=>$listingId,'start'=>$start,'end'=>$end]);
+            if($overlap->fetchColumn())throw new DomainException('Those dates are already reserved. Try different dates.');
+            $reservationId=new_id($pdo,'reservation');$rent=(float)$listing['monthly_rent'];$fee=350.00;$total=$rent*$months+$fee;
+            $insert=$pdo->prepare("INSERT INTO reservations(id,listing_id,renter_id,host_id,start_date,end_date,guests,months,monthly_rent,service_fee,total_amount,status,expires_at) VALUES(:id,:listing,:renter,:host,:start,:end,:guests,:months,:rent,:fee,:total,'On Hold',NOW()+INTERVAL '24 hours')");
+            $insert->execute(['id'=>$reservationId,'listing'=>$listingId,'renter'=>$user['id'],'host'=>$listing['host_id'],'start'=>$start,'end'=>$end,'guests'=>$guests,'months'=>$months,'rent'=>$rent,'fee'=>$fee,'total'=>$total]);
+            log_reservation_status($pdo,$reservationId,null,'On Hold',$user['id'],'Renter created a 24-hour hold.');
+            $pdo->commit();
+        } catch(Throwable $e) { if($pdo->inTransaction())$pdo->rollBack(); if($e instanceof PDOException && $e->getCode()==='23P01')throw new DomainException('Those dates were just reserved by another user.'); throw $e; }
+        json_response(['reservation'=>api_reservation_row($pdo,$reservationId),'message'=>'Your dates are on hold for 24 hours.'],201);
+    }
+
+    if (preg_match('#^/reservations/([A-Za-z0-9_-]+)/accept$#',$path,$m) && $method==='POST') {
+        require_csrf();$user=require_verified($pdo,['host','admin']);$pdo->beginTransaction();
+        try{$r=lock_reservation($pdo,$m[1]);if(!$r)json_response(['error'=>'Reservation not found.'],404);require_owner_or_admin($user,$r['host_id']);if($r['status']!=='On Hold')throw new DomainException('Only an On Hold reservation can become Reserved.');if($r['expires_at'] && strtotime($r['expires_at'])<time())throw new DomainException('This hold has expired.');$pdo->prepare("UPDATE reservations SET status='Reserved',expires_at=NULL,updated_at=NOW() WHERE id=:id")->execute(['id'=>$m[1]]);log_reservation_status($pdo,$m[1],'On Hold','Reserved',$user['id'],'Host accepted the reservation.');$pdo->commit();}catch(Throwable $e){if($pdo->inTransaction())$pdo->rollBack();throw $e;}
+        json_response(['reservation'=>api_reservation_row($pdo,$m[1])]);
+    }
+
+    if (preg_match('#^/reservations/([A-Za-z0-9_-]+)/cancel$#',$path,$m) && $method==='POST') {
+        require_csrf();$user=require_verified($pdo);$pdo->beginTransaction();
+        try{$r=lock_reservation($pdo,$m[1]);if(!$r)json_response(['error'=>'Reservation not found.'],404);if($user['role']!=='admin'&&!in_array($user['id'],[$r['renter_id'],$r['host_id']],true))json_response(['error'=>'You cannot cancel this reservation.'],403);if($r['status']==='Cancelled')throw new DomainException('Reservation is already cancelled.');$pdo->prepare("UPDATE reservations SET status='Cancelled',cancelled_at=NOW(),expires_at=NULL,updated_at=NOW() WHERE id=:id")->execute(['id'=>$m[1]]);log_reservation_status($pdo,$m[1],$r['status'],'Cancelled',$user['id'],'Reservation cancelled.');$pdo->prepare("UPDATE payments SET status='Refunded' WHERE reservation_id=:id AND status='Paid'")->execute(['id'=>$m[1]]);$pdo->prepare("UPDATE receipts SET status='REFUNDED' WHERE reservation_id=:receipt_id AND EXISTS(SELECT 1 FROM payments p WHERE p.reservation_id=:payment_id AND p.status='Refunded')")->execute(['receipt_id'=>$m[1],'payment_id'=>$m[1]]);$pdo->commit();}catch(Throwable $e){if($pdo->inTransaction())$pdo->rollBack();throw $e;}
+        json_response(['ok'=>true,'reservation'=>api_reservation_row($pdo,$m[1])]);
+    }
+
+    if (preg_match('#^/payments/([A-Za-z0-9_-]+)$#',$path,$m) && $method==='POST') {
+        require_csrf();$user=require_verified($pdo,['renter','admin']);$data=request_data();$methodChoice=(string)($data['payment_method']??'Online');$reservationId=$m[1];
+        if(!in_array($methodChoice,['Online','COD'],true))throw new InvalidArgumentException('Choose Online or COD.');
+        $pdo->beginTransaction();
+        try{
+            $r=lock_reservation($pdo,$reservationId);if(!$r)json_response(['error'=>'Reservation not found.'],404);if($r['renter_id']!==$user['id']&&$user['role']!=='admin')json_response(['error'=>'You can only pay for your own reservation.'],403);
+            if($r['status']==='On Hold')throw new DomainException('Your reservation is still On Hold. Wait for the host to accept it before paying.');
+            if($r['status']!=='Reserved')throw new DomainException('Only a host-accepted Reserved reservation can be paid.');
+            if($methodChoice==='COD'){
+                $existing=$pdo->prepare("SELECT p.id,rc.id AS receipt_id FROM payments p LEFT JOIN receipts rc ON rc.reservation_id=p.reservation_id WHERE p.reservation_id=:reservation AND p.payment_method='COD' AND p.status='Pending' ORDER BY p.created_at DESC LIMIT 1");
+                $existing->execute(['reservation'=>$reservationId]);$existingCod=$existing->fetch();
+                if($existingCod){$pdo->commit();json_response(['payment_status'=>'Pending','reservation_status'=>'Reserved','receipt_id'=>$existingCod['receipt_id'],'message'=>'A pending COD receipt already exists.']);}
+            } else {
+                $pendingCod=$pdo->prepare("SELECT 1 FROM payments WHERE reservation_id=:reservation AND payment_method='COD' AND status='Pending' LIMIT 1");
+                $pendingCod->execute(['reservation'=>$reservationId]);
+                if($pendingCod->fetchColumn())throw new DomainException('A pending COD payment is already recorded for this reservation.');
+            }
+            $paymentId=new_id($pdo,'payment');
+            if($methodChoice==='COD'){
+                $reference='BDZ-COD-' . strtoupper(bin2hex(random_bytes(5)));
+                $pdo->prepare("INSERT INTO payments(id,reservation_id,payer_id,provider,payment_method,amount,status,reference_number,gateway_payload) VALUES(:id,:reservation,:payer,'COD','COD',:amount,'Pending',:reference,'{}'::jsonb)")->execute(['id'=>$paymentId,'reservation'=>$reservationId,'payer'=>$user['id'],'amount'=>$r['total_amount'],'reference'=>$reference]);
+                $receiptId=create_receipt($pdo,$reservationId,$paymentId,'PENDING');
+                $pdo->commit();
+                json_response(['payment_status'=>'Pending','reservation_status'=>'Reserved','receipt_id'=>$receiptId,'reservation'=>api_reservation_row($pdo,$reservationId),'message'=>'COD selected. Pay the host on move-in; your receipt is ready.'],201);
+            }
+            $gateway=new SimulatedPaymentGateway();$result=$gateway->charge($data,(int)round((float)$r['total_amount']*100));
+            $reference=$result['reference'];
+            $p=$pdo->prepare('INSERT INTO payments(id,reservation_id,payer_id,provider,payment_method,amount,status,reference_number,gateway_payload,paid_at) VALUES(:id,:reservation,:payer,:provider,\'Online\',:amount,:status_value,:reference,CAST(:payload AS jsonb),CASE WHEN :status_case=\'Paid\' THEN NOW() ELSE NULL END)');
+            $p->execute(['id'=>$paymentId,'reservation'=>$reservationId,'payer'=>$user['id'],'provider'=>$result['provider'],'amount'=>$r['total_amount'],'status_value'=>$result['status'],'status_case'=>$result['status'],'reference'=>$reference,'payload'=>json_encode(['simulated'=>true,'message'=>$result['message']])]);
+            $receiptId=null;
+            if($result['status']==='Paid'){
+                $pdo->prepare("UPDATE reservations SET status='Confirmed',updated_at=NOW() WHERE id=:id")->execute(['id'=>$reservationId]);log_reservation_status($pdo,$reservationId,'Reserved','Confirmed',$user['id'],'Simulated online payment succeeded.');
+                $receiptId=create_receipt($pdo,$reservationId,$paymentId,'PAID');
+            }
+            $pdo->commit();
+        }catch(Throwable $e){if($pdo->inTransaction())$pdo->rollBack();throw $e;}
+        json_response(['payment_status'=>$result['status'],'reservation_status'=>$result['status']==='Paid'?'Confirmed':'Reserved','receipt_id'=>$receiptId,'reference'=>$reference,'message'=>$result['message']],201);
+    }
+
+    if (preg_match('#^/reservations/([A-Za-z0-9_-]+)/cod-paid$#',$path,$m) && $method==='POST') {
+        require_csrf();$user=require_verified($pdo,['host','admin']);$pdo->beginTransaction();
+        try{$r=lock_reservation($pdo,$m[1]);if(!$r)json_response(['error'=>'Reservation not found.'],404);require_owner_or_admin($user,$r['host_id']);if($r['status']!=='Reserved')throw new DomainException('Only a Reserved COD booking can be marked paid.');$p=$pdo->prepare("SELECT * FROM payments WHERE reservation_id=:id AND payment_method='COD' AND status='Pending' ORDER BY created_at DESC LIMIT 1 FOR UPDATE");$p->execute(['id'=>$m[1]]);$payment=$p->fetch();if(!$payment)throw new DomainException('No pending COD payment was found.');$pdo->prepare("UPDATE payments SET status='Paid',paid_at=NOW() WHERE id=:id")->execute(['id'=>$payment['id']]);$pdo->prepare("UPDATE reservations SET status='Confirmed',updated_at=NOW() WHERE id=:id")->execute(['id'=>$m[1]]);log_reservation_status($pdo,$m[1],'Reserved','Confirmed',$user['id'],'Host confirmed COD payment.');$pdo->prepare("UPDATE receipts SET status='PAID' WHERE reservation_id=:id")->execute(['id'=>$m[1]]);$pdo->commit();}catch(Throwable $e){if($pdo->inTransaction())$pdo->rollBack();throw $e;}
+        json_response(['ok'=>true,'reservation'=>api_reservation_row($pdo,$m[1])]);
+    }
+
+    if (preg_match('#^/receipts/([A-Za-z0-9_-]+)$#',$path,$m) && $method==='GET') {
+        $user=require_user($pdo);
+        $stmt=$pdo->prepare("SELECT rc.*,r.*,l.title AS listing_title,l.street,l.barangay,h.full_name AS host_name,h.phone AS host_phone,u.full_name AS renter_name,u.phone AS renter_phone,p.provider,p.payment_method,p.amount,p.status AS payment_status,p.reference_number AS payment_reference
+          FROM receipts rc INNER JOIN reservations r ON r.id=rc.reservation_id INNER JOIN listings l ON l.id=r.listing_id
+          INNER JOIN users h ON h.id=r.host_id INNER JOIN users u ON u.id=r.renter_id INNER JOIN payments p ON p.id=rc.payment_id WHERE rc.id=:id");
+        $stmt->execute(['id'=>$m[1]]);$receipt=$stmt->fetch();if(!$receipt)json_response(['error'=>'Receipt not found.'],404);if($user['role']!=='admin'&&!in_array($user['id'],[$receipt['renter_id'],$receipt['host_id']],true))json_response(['error'=>'Receipt access denied.'],403);json_response(['receipt'=>$receipt]);
+    }
+
+    if ($path === '/messages/read' && $method === 'POST') {
+        require_csrf();$user=require_verified($pdo);$data=request_data();$listingId=(string)($data['listing_id']??'');$other=(string)($data['with_user']??'');
+        if($listingId===''||$other==='')throw new InvalidArgumentException('Choose a conversation first.');
+        $pdo->prepare('UPDATE messages SET is_read=TRUE WHERE listing_id=:listing AND from_user_id=:other AND to_user_id=:me')->execute(['listing'=>$listingId,'other'=>$other,'me'=>$user['id']]);
+        json_response(['ok'=>true]);
+    }
+    if ($path === '/messages' && $method === 'GET') {
+        $user=require_verified($pdo);$listingId=trim((string)($_GET['listing_id']??''));$with=trim((string)($_GET['with_user']??''));
+        if($listingId!==''&&$with!==''){
+            $stmt=$pdo->prepare("SELECT m.*,a.full_name AS from_name,b.full_name AS to_name FROM messages m INNER JOIN users a ON a.id=m.from_user_id INNER JOIN users b ON b.id=m.to_user_id WHERE m.listing_id=:listing AND ((m.from_user_id=:me_from AND m.to_user_id=:other_to) OR (m.from_user_id=:other_from AND m.to_user_id=:me_to)) ORDER BY m.created_at");$stmt->execute(['listing'=>$listingId,'me_from'=>$user['id'],'other_to'=>$with,'other_from'=>$with,'me_to'=>$user['id']]);$items=$stmt->fetchAll();json_response(['items'=>$items]);
+        }
+        $stmt=$pdo->prepare("WITH me AS (SELECT CAST(:me AS text) AS id), ranked AS (
+          SELECT m.*, l.title AS listing_title,
+                 CASE WHEN m.from_user_id=me.id THEN m.to_user_id ELSE m.from_user_id END AS other_user_id,
+                 ROW_NUMBER() OVER (PARTITION BY m.listing_id, CASE WHEN m.from_user_id=me.id THEN m.to_user_id ELSE m.from_user_id END ORDER BY m.created_at DESC) AS row_num
+          FROM messages m CROSS JOIN me INNER JOIN listings l ON l.id=m.listing_id
+          WHERE m.from_user_id=me.id OR m.to_user_id=me.id
+        ) SELECT ranked.*, other.full_name AS other_name,
+          (SELECT COUNT(*) FROM messages unread CROSS JOIN me WHERE unread.listing_id=ranked.listing_id AND unread.from_user_id=ranked.other_user_id AND unread.to_user_id=me.id AND unread.is_read=FALSE) AS unread_count
+          FROM ranked INNER JOIN users other ON other.id=ranked.other_user_id WHERE ranked.row_num=1 ORDER BY ranked.created_at DESC");$stmt->execute(['me'=>$user['id']]);json_response(['items'=>$stmt->fetchAll()]);
+    }
+    if ($path === '/messages' && $method === 'POST') {
+        require_csrf();$user=require_verified($pdo);$data=request_data();$listingId=(string)($data['listing_id']??'');$to=(string)($data['to_user_id']??'');$body=trim((string)($data['body']??''));if($body===''||text_length($body)>2000)throw new InvalidArgumentException('Message must be between 1 and 2,000 characters.');$stmt=$pdo->prepare('SELECT host_id FROM listings WHERE id=:id AND status=\'Published\'');$stmt->execute(['id'=>$listingId]);$host=$stmt->fetchColumn();if(!$host)json_response(['error'=>'Listing not found.'],404);if($user['id']!==$host){$allowed=$pdo->prepare("SELECT 1 FROM reservations WHERE listing_id=:listing AND renter_id=:user AND host_id=:host");$allowed->execute(['listing'=>$listingId,'user'=>$user['id'],'host'=>$host]);if(!$allowed->fetchColumn())throw new DomainException('Message this host after creating a reservation request.');}if($user['id']===$host){if($to===''||$to===$host)throw new InvalidArgumentException('Choose the renter you want to message.');$allowedTo=$pdo->prepare('SELECT 1 FROM reservations WHERE listing_id=:listing AND host_id=:host AND renter_id=:renter');$allowedTo->execute(['listing'=>$listingId,'host'=>$host,'renter'=>$to]);if(!$allowedTo->fetchColumn())throw new DomainException('You can message renters who have a reservation on this listing.');}else{$to=$host;}$id=new_id($pdo,'message');$pdo->prepare('INSERT INTO messages(id,listing_id,from_user_id,to_user_id,body) VALUES(:id,:listing,:from,:to,:body)')->execute(['id'=>$id,'listing'=>$listingId,'from'=>$user['id'],'to'=>$to,'body'=>$body]);json_response(['id'=>$id],201);
+    }
+
+    if (preg_match('#^/messages/([A-Za-z0-9_-]+)$#',$path,$m) && $method==='PATCH') {
+        require_csrf();$user=require_verified($pdo);$data=request_data();$body=trim((string)($data['body']??''));
+        if($body===''||text_length($body)>2000)throw new InvalidArgumentException('Message must be between 1 and 2,000 characters.');
+        $stmt=$pdo->prepare('SELECT from_user_id FROM messages WHERE id=:id');$stmt->execute(['id'=>$m[1]]);$sender=$stmt->fetchColumn();
+        if(!$sender)json_response(['error'=>'Message not found.'],404);if($user['role']!=='admin'&&$sender!==$user['id'])json_response(['error'=>'Only the sender can edit this message.'],403);
+        $pdo->prepare('UPDATE messages SET body=:body WHERE id=:id')->execute(['body'=>$body,'id'=>$m[1]]);json_response(['ok'=>true]);
+    }
+    if (preg_match('#^/messages/([A-Za-z0-9_-]+)$#',$path,$m) && $method==='DELETE') {
+        require_csrf();$user=require_user($pdo);$stmt=$pdo->prepare('SELECT from_user_id,to_user_id FROM messages WHERE id=:id');$stmt->execute(['id'=>$m[1]]);$row=$stmt->fetch();
+        if(!$row)json_response(['error'=>'Message not found.'],404);if($user['role']!=='admin'&&!in_array($user['id'],[$row['from_user_id'],$row['to_user_id']],true))json_response(['error'=>'You cannot delete this message.'],403);
+        $pdo->prepare('DELETE FROM messages WHERE id=:id')->execute(['id'=>$m[1]]);json_response(['ok'=>true]);
+    }
+
+    if ($path === '/reviews' && $method === 'POST') {
+        require_csrf();$user=require_verified($pdo,['renter']);$data=request_data();$reservationId=(string)($data['reservation_id']??'');$rating=(float)($data['rating']??0);$body=trim((string)($data['body']??''));$title=trim((string)($data['title']??''));if($rating<1||$rating>5||$body===''||text_length($body)>1500)throw new InvalidArgumentException('Choose a rating from 1 to 5 and write a review.');$stmt=$pdo->prepare("SELECT * FROM reservations WHERE id=:id AND renter_id=:user AND status='Confirmed' AND end_date<=CURRENT_DATE");$stmt->execute(['id'=>$reservationId,'user'=>$user['id']]);$r=$stmt->fetch();if(!$r)throw new DomainException('Reviews are available only after a confirmed stay has ended.');$id=new_id($pdo,'review');$pdo->prepare('INSERT INTO reviews(id,reservation_id,listing_id,renter_id,rating,title,body) VALUES(:id,:reservation,:listing,:renter,:rating,:title,:body)')->execute(['id'=>$id,'reservation'=>$reservationId,'listing'=>$r['listing_id'],'renter'=>$user['id'],'rating'=>$rating,'title'=>$title,'body'=>$body]);json_response(['id'=>$id],201);
+    }
+
+    if (preg_match('#^/reviews/([A-Za-z0-9_-]+)$#',$path,$m) && $method==='PATCH') {
+        require_csrf();$user=require_verified($pdo,['renter','admin']);$data=request_data();$rating=(float)($data['rating']??0);$title=trim((string)($data['title']??''));$body=trim((string)($data['body']??''));
+        if($rating<1||$rating>5||$body===''||text_length($body)>1500||text_length($title)>100)throw new InvalidArgumentException('Choose a rating from 1 to 5 and provide a review under 1,500 characters.');
+        $stmt=$pdo->prepare('SELECT renter_id FROM reviews WHERE id=:id');$stmt->execute(['id'=>$m[1]]);$owner=$stmt->fetchColumn();if(!$owner)json_response(['error'=>'Review not found.'],404);if($user['role']!=='admin'&&$owner!==$user['id'])json_response(['error'=>'You can only edit your own review.'],403);
+        $pdo->prepare('UPDATE reviews SET rating=:rating,title=:title,body=:body WHERE id=:id')->execute(['rating'=>$rating,'title'=>$title,'body'=>$body,'id'=>$m[1]]);json_response(['ok'=>true]);
+    }
+    if (preg_match('#^/reviews/([A-Za-z0-9_-]+)$#',$path,$m) && $method==='DELETE') {
+        require_csrf();$user=require_user($pdo);$stmt=$pdo->prepare('SELECT renter_id FROM reviews WHERE id=:id');$stmt->execute(['id'=>$m[1]]);$owner=$stmt->fetchColumn();if(!$owner)json_response(['error'=>'Review not found.'],404);if($user['role']!=='admin'&&$owner!==$user['id'])json_response(['error'=>'You can only delete your own review.'],403);
+        $pdo->prepare('DELETE FROM reviews WHERE id=:id')->execute(['id'=>$m[1]]);json_response(['ok'=>true]);
+    }
+
+    if ($path === '/amenities' && $method === 'GET') {
+        $stmt=$pdo->prepare('SELECT id,name,icon,category FROM amenities ORDER BY category,name');$stmt->execute();json_response(['items'=>$stmt->fetchAll()]);
+    }
+
+    if ($path === '/service-requests' && $method === 'GET') {
+        $user=require_verified($pdo);$where=$user['role']==='admin'?'TRUE':'(r.renter_id=:renter OR r.host_id=:host)';
+        $stmt=$pdo->prepare('SELECT s.*,l.title AS listing_title,r.host_id,r.renter_id FROM service_requests s INNER JOIN reservations r ON r.id=s.reservation_id INNER JOIN listings l ON l.id=r.listing_id WHERE '.$where.' ORDER BY s.created_at DESC');
+        $stmt->execute($user['role']==='admin'?[]:['renter'=>$user['id'],'host'=>$user['id']]);json_response(['items'=>$stmt->fetchAll()]);
+    }
+    if ($path === '/service-requests' && $method === 'POST') {
+        require_csrf(); $user=require_verified($pdo); $data=request_data(); $reservationId=(string)($data['reservation_id']??''); $type=(string)($data['request_type']??''); $body=trim((string)($data['description']??''));
+        if(!in_array($type,['Cleaning','Maintenance','Extra bed','Other'],true)||text_length($body)<5||text_length($body)>1000) throw new InvalidArgumentException('Choose a service type and provide a short description.');
+        $stmt=$pdo->prepare('SELECT renter_id,host_id FROM reservations WHERE id=:id');$stmt->execute(['id'=>$reservationId]);$r=$stmt->fetch();if(!$r||!in_array($user['id'],[$r['renter_id'],$r['host_id']],true))json_response(['error'=>'You cannot request service for this reservation.'],403);
+        $id=new_id($pdo,'service_request');$pdo->prepare('INSERT INTO service_requests(id,reservation_id,requester_id,request_type,description) VALUES(:id,:reservation,:requester,:type,:body)')->execute(['id'=>$id,'reservation'=>$reservationId,'requester'=>$user['id'],'type'=>$type,'body'=>$body]);json_response(['id'=>$id],201);
+    }
+    if (preg_match('#^/service-requests/([A-Za-z0-9_-]+)$#',$path,$m) && $method==='PATCH') {
+        require_csrf();$user=require_verified($pdo,['host','admin']);$data=request_data();$status=(string)($data['status']??'');if(!in_array($status,['New','In Progress','Done'],true))throw new InvalidArgumentException('Invalid service request status.');
+        $stmt=$pdo->prepare('SELECT r.host_id FROM service_requests s INNER JOIN reservations r ON r.id=s.reservation_id WHERE s.id=:id');$stmt->execute(['id'=>$m[1]]);$host=$stmt->fetchColumn();if(!$host)json_response(['error'=>'Service request not found.'],404);require_owner_or_admin($user,(string)$host);$pdo->prepare('UPDATE service_requests SET status=:status,updated_at=NOW() WHERE id=:id')->execute(['status'=>$status,'id'=>$m[1]]);json_response(['ok'=>true]);
+    }
+
+    if ($path === '/host/dashboard' && $method === 'GET') {
+        $user=require_verified($pdo,['host','admin']);
+        expire_holds($pdo);$uid=$user['id'];
+        $stats=$pdo->prepare("SELECT COUNT(*) AS listing_count, COALESCE(SUM(monthly_rent),0) AS monthly_value FROM listings WHERE host_id=:id AND status<>'Archived'");$stats->execute(['id'=>$uid]);
+        $res=$pdo->prepare("SELECT COUNT(*) FILTER (WHERE status='On Hold') AS on_hold,COUNT(*) FILTER (WHERE status='Reserved') AS reserved,COUNT(*) FILTER (WHERE status='Confirmed') AS confirmed FROM reservations WHERE host_id=:id");$res->execute(['id'=>$uid]);
+        $listings=$pdo->prepare(listing_base_sql() . ' WHERE l.host_id=:id ORDER BY l.created_at DESC');$listings->execute(['id'=>$uid]);
+        $reservations=$pdo->prepare("SELECT r.*,l.title AS listing_title,u.full_name AS renter_name,u.phone AS renter_phone,p.payment_method,p.status AS payment_status FROM reservations r INNER JOIN listings l ON l.id=r.listing_id INNER JOIN users u ON u.id=r.renter_id LEFT JOIN LATERAL(SELECT payment_method,status FROM payments px WHERE px.reservation_id=r.id ORDER BY px.created_at DESC LIMIT 1)p ON TRUE WHERE r.host_id=:id ORDER BY r.created_at DESC LIMIT 100");$reservations->execute(['id'=>$uid]);
+        json_response(['stats'=>$stats->fetch(),'reservation_stats'=>$res->fetch(),'listings'=>array_map('listing_shape',$listings->fetchAll()),'reservations'=>$reservations->fetchAll()]);
+    }
+
+    if ($path === '/admin/stack-check' && $method === 'GET') {
+        require_role($pdo,['admin']);
+        $stmt=$pdo->prepare('SELECT user_id,expires_at FROM php_sessions WHERE id=:id');$stmt->execute(['id'=>session_id()]);$row=$stmt->fetch();
+        json_response(['session_marker'=>$_SESSION['stack_probe']??null,'session_row_exists'=>(bool)$row,'session_user_id'=>$row['user_id']??null,'session_expires_at'=>$row['expires_at']??null]);
+    }
+    if ($path === '/admin/stack-check' && $method === 'POST') {
+        require_csrf();require_role($pdo,['admin']);
+        $token=bin2hex(random_bytes(16));$_SESSION['stack_probe']=$token;
+        $pdo->beginTransaction();
+        try{$lockProbe=$pdo->prepare('SELECT id FROM listings ORDER BY id LIMIT 1 FOR UPDATE');$lockProbe->execute();$row=$lockProbe->fetch();if(!$row)throw new RuntimeException('Seed a listing before running the row-lock test.');$probe=$pdo->prepare('SELECT 1');$probe->execute();$probe->fetchColumn();$lockedListing=$row['id'];$pdo->rollBack();}catch(Throwable $e){if($pdo->inTransaction())$pdo->rollBack();throw $e;}
+        $probe=upload_image($_FILES['probe_photo']??[],'id-verifications','stack-probes');
+        json_response(['ok'=>true,'session_marker'=>$token,'row_lock'=>'acquired_and_rolled_back','listing_id'=>$lockedListing,'private_upload_path'=>$probe,'private_signed_url'=>signed_storage_url('id-verifications',$probe,300),'message'=>'Repeat GET /api/admin/stack-check to confirm the marker persisted in php_sessions.'],201);
+    }
+
+    if ($path === '/admin/stats' && $method === 'GET') {
+        require_role($pdo,['admin']);
+        expire_holds($pdo);
+        $statsQuery=$pdo->prepare("SELECT (SELECT COUNT(*) FROM users) AS users,(SELECT COUNT(*) FROM listings WHERE status='Published') AS listings,(SELECT COUNT(*) FROM reservations) AS reservations,(SELECT COUNT(*) FROM reservations WHERE status='On Hold') AS on_hold,(SELECT COUNT(*) FROM id_verifications WHERE status='Pending Verification') AS pending_verifications,(SELECT COUNT(*) FROM payments WHERE status='Paid') AS paid_payments,(SELECT COALESCE(SUM(amount),0) FROM payments WHERE status='Paid') AS paid_total");$statsQuery->execute();$stats=$statsQuery->fetch();json_response(['stats'=>$stats]);
+    }
+    if ($path === '/admin/verifications' && $method === 'GET') {
+        require_role($pdo,['admin']);
+        $pageNo = max(1, (int)($_GET['page'] ?? 1));
+        $pageSize = 12;
+        $totalQuery = $pdo->prepare('SELECT COUNT(*) FROM id_verifications');
+        $totalQuery->execute();
+        $total = (int)$totalQuery->fetchColumn();
+        $stmt = $pdo->prepare("SELECT v.*,u.full_name,u.email,u.phone,u.role
+            FROM id_verifications v INNER JOIN users u ON u.id=v.user_id
+            ORDER BY CASE v.status WHEN 'Pending Verification' THEN 0 ELSE 1 END,v.created_at DESC
+            LIMIT :limit OFFSET :offset");
+        $stmt->bindValue(':limit', $pageSize, PDO::PARAM_INT);
+        $stmt->bindValue(':offset', ($pageNo - 1) * $pageSize, PDO::PARAM_INT);
+        $stmt->execute();
+        $rows = $stmt->fetchAll();
+        $specs = [];
+        foreach ($rows as $index => $row) {
+            $specs[] = ['bucket' => 'id-verifications', 'object' => (string)$row['id_photo_path']];
+            $specs[] = ['bucket' => 'id-verifications', 'object' => (string)$row['selfie_photo_path']];
+        }
+        $signedUrls = signed_storage_urls($specs, 300);
+        foreach ($rows as $index => &$row) {
+            $row['id_photo_url'] = $signedUrls[$index * 2] ?? null;
+            $row['selfie_photo_url'] = $signedUrls[$index * 2 + 1] ?? null;
+        }
+        unset($row);
+        json_response(['items' => $rows, 'page' => $pageNo, 'pages' => (int)ceil($total / $pageSize), 'total' => $total]);
+    }
+    if (preg_match('#^/admin/verifications/([A-Za-z0-9_-]+)$#',$path,$m)&&$method==='PATCH') {
+        require_csrf();$admin=require_role($pdo,['admin']);$data=request_data();$status=(string)($data['status']??'');$reason=trim((string)($data['reason']??''));if(!in_array($status,['Verified','Rejected'],true))throw new InvalidArgumentException('Choose Verified or Rejected.');if($status==='Rejected'&&$reason==='')throw new InvalidArgumentException('A rejection reason is required.');$pdo->beginTransaction();try{$stmt=$pdo->prepare('SELECT user_id FROM id_verifications WHERE id=:id FOR UPDATE');$stmt->execute(['id'=>$m[1]]);$uid=$stmt->fetchColumn();if(!$uid)json_response(['error'=>'Verification not found.'],404);$pdo->prepare('UPDATE id_verifications SET status=:status,rejection_reason=:reason,reviewed_by=:admin,reviewed_at=NOW() WHERE id=:id')->execute(['status'=>$status,'reason'=>$status==='Rejected'?$reason:null,'admin'=>$admin['id'],'id'=>$m[1]]);$pdo->prepare('UPDATE users SET verification_status=:status,verification_reason=:reason,updated_at=NOW() WHERE id=:user')->execute(['status'=>$status,'reason'=>$status==='Rejected'?$reason:null,'user'=>$uid]);$pdo->commit();}catch(Throwable $e){if($pdo->inTransaction())$pdo->rollBack();throw $e;}json_response(['ok'=>true]);
+    }
+    if ($path === '/admin/users' && $method === 'GET') {
+        require_role($pdo,['admin']);$stmt=$pdo->prepare('SELECT id,full_name,email,phone,role,verification_status,is_active,created_at FROM users ORDER BY created_at DESC');$stmt->execute();json_response(['items'=>$stmt->fetchAll()]);
+    }
+    if (preg_match('#^/admin/users/([A-Za-z0-9_-]+)$#',$path,$m) && in_array($method,['PATCH','DELETE'],true)) {
+        require_csrf(); require_role($pdo,['admin']);
+        if ($method==='DELETE') { $pdo->prepare('UPDATE users SET is_active=FALSE,updated_at=NOW() WHERE id=:id')->execute(['id'=>$m[1]]); json_response(['ok'=>true]); }
+        $data=request_data(); $sets=[]; $params=['id'=>$m[1]];
+        if (isset($data['role'])) { if(!in_array($data['role'],['renter','host','admin'],true)) throw new InvalidArgumentException('Invalid user role.'); $sets[]='role=:role'; $params['role']=$data['role']; }
+        if (array_key_exists('is_active',$data)) { $sets[]='is_active=:active'; $params['active']=(bool)$data['is_active']; }
+        if (!$sets) throw new InvalidArgumentException('No user fields to update.');
+        $pdo->prepare('UPDATE users SET '.implode(',',$sets).',updated_at=NOW() WHERE id=:id')->execute($params); json_response(['ok'=>true]);
+    }
+
+    if ($path === '/admin/listings' && $method === 'GET') {
+        require_role($pdo,['admin']);
+        expire_holds($pdo);$stmt=$pdo->prepare(listing_base_sql() . ' ORDER BY l.created_at DESC');$stmt->execute();json_response(['items'=>array_map('listing_shape',$stmt->fetchAll())]);
+    }
+    if ($path === '/admin/reservations' && $method === 'GET') {
+        require_role($pdo,['admin']);
+        expire_holds($pdo);$stmt=$pdo->prepare("SELECT r.*,l.title AS listing_title,rn.full_name AS renter_name,h.full_name AS host_name,p.status AS payment_status,p.provider FROM reservations r INNER JOIN listings l ON l.id=r.listing_id INNER JOIN users rn ON rn.id=r.renter_id INNER JOIN users h ON h.id=r.host_id LEFT JOIN LATERAL(SELECT * FROM payments px WHERE px.reservation_id=r.id ORDER BY created_at DESC LIMIT 1)p ON TRUE ORDER BY r.created_at DESC LIMIT 300");$stmt->execute();json_response(['items'=>$stmt->fetchAll()]);
+    }
+    if (preg_match('#^/admin/reservations/([A-Za-z0-9_-]+)$#', $path, $m) && $method === 'PATCH') {
+        require_csrf();
+        $admin = require_role($pdo, ['admin']);
+        $data = request_data();
+        $status = (string)($data['status'] ?? '');
+        if (!in_array($status, ['Confirmed', 'Reserved', 'On Hold', 'Cancelled'], true)) {
+            throw new InvalidArgumentException('Choose one of the four reservation statuses.');
+        }
+        $pdo->beginTransaction();
+        try {
+            $reservation = lock_reservation($pdo, $m[1]);
+            if (!$reservation) json_response(['error' => 'Reservation not found.'], 404);
+            $oldStatus = (string)$reservation['status'];
+            if ($oldStatus === $status) {
+                $pdo->commit();
+                json_response(['ok' => true, 'status' => $status, 'message' => 'Reservation already has that status.']);
+            }
+            $update = $pdo->prepare("UPDATE reservations SET status=:status, expires_at=CASE WHEN :hold_status='On Hold' THEN NOW()+INTERVAL '24 hours' ELSE NULL END, cancelled_at=CASE WHEN :cancelled_status='Cancelled' THEN NOW() ELSE NULL END, updated_at=NOW() WHERE id=:id");
+            $update->execute(['status' => $status, 'hold_status' => $status, 'cancelled_status' => $status, 'id' => $m[1]]);
+            log_reservation_status($pdo, $m[1], $oldStatus, $status, $admin['id'], 'Administrator status override.');
+            if ($status === 'Cancelled') {
+                $pdo->prepare("UPDATE payments SET status='Refunded' WHERE reservation_id=:id AND status='Paid'")->execute(['id' => $m[1]]);
+                $pdo->prepare("UPDATE receipts SET status='REFUNDED' WHERE reservation_id=:id AND EXISTS (SELECT 1 FROM payments p WHERE p.reservation_id=:payment_reservation AND p.status='Refunded')")->execute(['id' => $m[1], 'payment_reservation' => $m[1]]);
+            }
+            $pdo->commit();
+        } catch (PDOException $e) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            if ($e->getCode() === '23P01') throw new DomainException('The override would overlap another active reservation. Cancel or adjust the conflicting reservation first.');
+            throw $e;
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            throw $e;
+        }
+        json_response(['ok' => true, 'reservation' => api_reservation_row($pdo, $m[1])]);
+    }
+    if ($path === '/admin/payments' && $method === 'GET') {
+        require_role($pdo,['admin']);$stmt=$pdo->prepare('SELECT p.*,r.listing_id,l.title AS listing_title,u.full_name AS renter_name FROM payments p INNER JOIN reservations r ON r.id=p.reservation_id INNER JOIN listings l ON l.id=r.listing_id INNER JOIN users u ON u.id=p.payer_id ORDER BY p.created_at DESC LIMIT 300');$stmt->execute();json_response(['items'=>$stmt->fetchAll()]);
+    }
+    if ($path === '/admin/double-book-test' && $method === 'POST') {
+        require_csrf();$user=require_role($pdo,['admin']);$data=request_data();$listingId=(string)($data['listing_id']??'');$start=(string)($data['start_date']??'');$end=(string)($data['end_date']??'');if(!validate_date($start)||!validate_date($end)||$end<=$start)throw new InvalidArgumentException('Choose a valid test date range.');$pdo->beginTransaction();try{$lock=$pdo->prepare('SELECT id,host_id,monthly_rent FROM listings WHERE id=:id FOR UPDATE');$lock->execute(['id'=>$listingId]);$listing=$lock->fetch();if(!$listing)throw new InvalidArgumentException('Choose a valid listing.');if($listing['host_id']===$user['id'])throw new InvalidArgumentException('Choose a listing hosted by another user.');$overlap=$pdo->prepare("SELECT 1 FROM reservations WHERE listing_id=:listing AND status IN ('Confirmed','Reserved','On Hold') AND daterange(start_date,end_date,'[)') && daterange(CAST(:start AS date),CAST(:end AS date),'[)')");$overlap->execute(['listing'=>$listingId,'start'=>$start,'end'=>$end]);if($overlap->fetchColumn())throw new DomainException('Conflict: another active reservation already holds these dates.');$id=new_id($pdo,'reservation');$rent=(float)$listing['monthly_rent'];$pdo->prepare("INSERT INTO reservations(id,listing_id,renter_id,host_id,start_date,end_date,guests,months,monthly_rent,service_fee,total_amount,status,expires_at) VALUES(:id,:listing,:renter,:host,:start,:end,1,1,:rent,0,:rent,'On Hold',NOW()+INTERVAL '24 hours')")->execute(['id'=>$id,'listing'=>$listingId,'renter'=>$user['id'],'host'=>$listing['host_id'],'start'=>$start,'end'=>$end,'rent'=>$rent]);log_reservation_status($pdo,$id,null,'On Hold',$user['id'],'Admin concurrent booking test.');$pdo->commit();json_response(['ok'=>true,'reservation_id'=>$id,'result'=>'created']);}catch(Throwable $e){if($pdo->inTransaction())$pdo->rollBack();if($e instanceof PDOException&&$e->getCode()==='23P01')json_response(['ok'=>false,'result'=>'conflict','error'=>'Exclusion constraint rejected overlapping dates.'],409);if($e instanceof DomainException)json_response(['ok'=>false,'result'=>'conflict','error'=>$e->getMessage()],409);throw $e;}
+    }
+
+    json_response(['error'=>'API route not found.','path'=>$path],404);
+} catch (InvalidArgumentException $e) {
+    json_response(['error'=>$e->getMessage()],422);
+} catch (DomainException $e) {
+    json_response(['error'=>$e->getMessage()],409);
+} catch (Throwable $e) {
+    error_log('BOARDz API error [' . get_class($e) . ']: ' . $e->getMessage());
+    json_response(['error'=>'The server could not complete this request. Check the deployment logs for the request ID.'],500);
+}

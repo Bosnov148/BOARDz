@@ -1,0 +1,401 @@
+(() => {
+  'use strict';
+  const $ = (s, root=document) => root.querySelector(s);
+  const $$ = (s, root=document) => [...root.querySelectorAll(s)];
+  const params = new URLSearchParams(location.search);
+  const page = document.body.dataset.page || 'home';
+  const state = {
+    csrf: '', user: null, listing: null, listings: [], total: 0, page: 1,
+    tripTab: 'upcoming', adminTab: 'overview', verificationPage: 1, mobileNav: false,
+    inbox: [], conversation: null, timer: null, selectedType: params.get('type') || 'all',
+  };
+  const types = ['Bedspace','Room','Studio','Apartment','House','Condo','Boarding House','Dormitory'];
+  const barangays = ['Poblacion','Obrero','Matina','Talomo','Buhangin','Lanang','Agdao','Sasa','Toril','Calinan','Mintal','Bago Gallera','Catalunan Grande','Maa','Bangkal','Bajada','Ecoland','Bucana','Tugbok','Cabantian','Panacan'];
+  const fallbackPhotos = [
+    'https://images.unsplash.com/photo-1522708323590-d24dbb6b0267?w=1200&auto=format&fit=crop',
+    'https://images.unsplash.com/photo-1502672260266-1c1ef2d93688?w=1200&auto=format&fit=crop',
+    'https://images.unsplash.com/photo-1540518614846-7eded433c457?w=1200&auto=format&fit=crop',
+  ];
+  const peso = n => new Intl.NumberFormat('en-PH',{style:'currency',currency:'PHP',maximumFractionDigits:0}).format(Number(n||0));
+  const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const fmtDate = value => value ? new Intl.DateTimeFormat('en-PH',{month:'short',day:'numeric',year:'numeric'}).format(new Date(`${String(value).slice(0,10)}T12:00:00`)) : '—';
+  const dateKey = d => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+  const today = () => dateKey(new Date());
+  const addDays = n => { const d=new Date(); d.setDate(d.getDate()+n); return dateKey(d); };
+  const pageUrl = name => `/${name}.html`;
+
+  async function api(path, options={}) {
+    const method = (options.method || 'GET').toUpperCase();
+    const headers = new Headers(options.headers || {});
+    if (method !== 'GET' && method !== 'HEAD') {
+      if (state.csrf) headers.set('X-CSRF-Token', state.csrf);
+      if (!(options.body instanceof FormData) && !headers.has('Content-Type')) headers.set('Content-Type','application/json');
+    }
+    const response = await fetch(`/api${path}`, { credentials:'same-origin', ...options, method, headers });
+    let data;
+    try { data = await response.json(); } catch { data = {}; }
+    if (!response.ok) {
+      const error = new Error(data.error || `Request failed (${response.status}).`);
+      error.status = response.status; error.data = data; throw error;
+    }
+    return data;
+  }
+  const post = (path, body={}) => api(path,{method:'POST',body:JSON.stringify(body)});
+  const patch = (path, body={}) => api(path,{method:'PATCH',body:JSON.stringify(body)});
+  function toast(message, bad=false) {
+    const root=$('#toast-root'); if(!root) return;
+    root.innerHTML=`<div class="toast" role="status" style="${bad?'background:#843e37':''}">${esc(message)}</div>`;
+    window.setTimeout(()=>{root.innerHTML='';},3600);
+  }
+  function loadingError(message) {
+    $('#app').innerHTML=`<div class="container section"><div class="empty-state"><div class="empty-icon">⌁</div><h3>BOARDz is not connected yet</h3><p>${esc(message)}</p><p class="inline-note">Configure the Vercel environment variables and run the Supabase SQL setup. The app does not use browser storage as a substitute database.</p><button class="btn btn-outline" data-action="retry">Try again</button></div></div>`;
+  }
+  function renderHeader() {
+    const isAdmin=state.user?.role==='admin';
+    const nav=[['Explore',pageUrl('explore'),['home','explore','listing','checkout'].includes(page)],['Saved',pageUrl('saved'),page==='saved'],['My Trips',pageUrl('trips'),page==='trips'],['Messages',pageUrl('messages'),page==='messages']];
+    if(state.user?.role==='host'||isAdmin) nav.push(['Host',pageUrl('host'),page==='host']);
+    if(isAdmin) nav.push(['Admin',pageUrl('admin'),page==='admin']);
+    $('#site-header').innerHTML=`<div class="header-inner">
+      <a class="brand" href="/"><span class="brand-mark">B</span><span class="brand-word">BOARD<span>z</span></span></a>
+      <nav class="main-nav ${state.mobileNav?'open':''}" aria-label="Main navigation">${nav.map(([label,url,active])=>`<a href="${url}" class="${active?'active':''}">${label}</a>`).join('')}</nav>
+      <button class="mobile-menu" aria-label="Toggle menu" data-action="mobile-menu">☰</button>
+      <div class="header-actions">${state.user?`<span class="user-label">${esc(state.user.full_name.split(' ')[0])}${state.user.verification_status==='Verified'?' ✓':''}</span><button class="btn btn-outline btn-small" data-action="logout">Log out</button>`:`<a class="btn btn-quiet btn-small" href="/auth.html">Log in</a><a class="btn btn-primary btn-small" href="/auth.html?mode=register">Sign up</a>`}</div>
+    </div>`;
+  }
+  function renderFooter() {
+    $('#site-footer').innerHTML=`<div class="footer-inner"><div><div class="footer-brand">BOARDz</div><p class="footer-copy">A better way to find a place in Davao City. Curated rentals, verified hosts, and a clearer reservation experience.</p></div><div class="footer-links"><a href="/explore.html">Explore</a><a href="/host.html">List a place</a><a href="/trips.html">My Trips</a><a href="/messages.html">Messages</a>${state.user?.role==='admin'?'<a href="/admin.html">Admin</a>':''}</div></div><div class="container" style="margin-top:22px;color:#79918f;font-size:10px">© ${new Date().getFullYear()} BOARDz · Davao City, Philippines</div>`;
+  }
+  function verifyBanner() {
+    if(state.user && state.user.role!=='admin' && state.user.verification_status!=='Verified') {
+      return `<div class="verify-banner"><div><strong>${state.user.verification_status==='Rejected'?'Your ID verification was rejected.':'Verify your ID to start booking.'}</strong><br><span class="inline-note">Your account is ${esc(state.user.verification_status)}. ${state.user.verification_status==='Rejected'?'Please contact BOARDz support for the next verification step.':'You can explore while an admin reviews your ID and selfie.'}</span></div></div>`;
+    }
+    return '';
+  }
+  function imageOf(item,index=0) { return item?.cover_url || item?.photos?.[0]?.url || fallbackPhotos[index%fallbackPhotos.length]; }
+  function availabilityMarkup(item) {
+    const a=item.availability||{status:'Available',booked_ranges:[]};
+    const booked=a.status==='Booked';
+    const ranges=Array.isArray(a.booked_ranges)?a.booked_ranges:[];
+    const rangeText=ranges.slice(0,5).map(r=>`${fmtDate(r.start_date)} – ${fmtDate(r.end_date)}`).join(' · ');
+    const detail=booked?`<strong>Available again on ${fmtDate(a.available_again)}</strong>${rangeText?`<span>Booked ranges: ${esc(rangeText)}</span>`:''}`:(rangeText?`<strong>Upcoming reservations</strong><span>${esc(rangeText)}</span>`:'');
+    return `<div class="availability"><button class="availability-toggle ${booked?'booked':'available'}" data-action="toggle-availability" aria-expanded="false">● ${booked?'Booked':'Available'} <span>＋</span></button><div class="availability-detail">${detail||'<strong>Currently available</strong><span>No active reservations are recorded.</span>'}</div></div>`;
+  }
+  function listingCard(item,index=0) {
+    const isSaved = !!item.is_favorite || page==='saved';
+    return `<article class="listing-card">
+      <div class="card-photo"><a href="/listing.html?id=${encodeURIComponent(item.id)}"><img loading="lazy" src="${esc(imageOf(item,index))}" alt="${esc(item.title)} rental in ${esc(item.barangay)}"></a>
+      ${item.is_featured?'<span class="photo-label">Popular choice</span>':''}
+      <button class="heart-btn ${isSaved?'saved':''}" aria-label="Save listing" data-action="favorite" data-id="${esc(item.id)}">${isSaved?'♥':'♡'}</button></div>
+      <div class="card-body"><div class="card-meta"><span>${esc(item.property_type)} · ${esc(item.barangay)}</span><span class="rating">${Number(item.rating)>0?Number(item.rating).toFixed(1):'New'} ${item.review_count?`· ${item.review_count}`:''}</span></div>
+      <a class="card-title" href="/listing.html?id=${encodeURIComponent(item.id)}">${esc(item.title)}</a><div class="card-location">${esc(item.street)}, ${esc(item.barangay)}, Davao City</div>
+      <div class="amenity-line"><span>✦ ${item.bedrooms||0} bed</span><span>♧ ${item.bathrooms||0} bath</span><span>♙ ${item.max_guests||1} guest${Number(item.max_guests)>1?'s':''}</span>${item.host_verified?'<span class="verified">✓ Verified Host</span>':''}</div>
+      <div class="card-bottom"><div><div class="price">${peso(item.monthly_rent)} <small>/ month</small></div>${item.host_verified?'<div class="verified">✓ Verified Host</div>':''}</div><a href="/listing.html?id=${encodeURIComponent(item.id)}" class="text-link">View place →</a></div>
+      ${availabilityMarkup(item)}</div></article>`;
+  }
+  function categoryChips(active='all') {
+    const labels=['All stays',...types];
+    return `<div class="category-row">${labels.map((t,i)=>`<button class="category-chip ${active===(i===0?'all':t)?'active':''}" data-action="category" data-type="${esc(i===0?'all':t)}">${i===0?'⌂ ':''}${esc(t)}</button>`).join('')}</div>`;
+  }
+  function searchForm(values={}) {
+    return `<form class="search-panel" data-form="search">
+      <div class="search-field"><label>Where in Davao?</label><input name="q" placeholder="USEP, Abreeza, Ecoland…" value="${esc(values.q||'')}" aria-label="Location"></div>
+      <div class="search-field"><label>Check-in</label><input type="date" name="check_in" min="${today()}" value="${esc(values.check_in||'')}"></div>
+      <div class="search-field"><label>Check-out</label><input type="date" name="check_out" min="${today()}" value="${esc(values.check_out||'')}"></div>
+      <div class="search-field"><label>Guests</label><select name="guests">${[1,2,3,4,5,6,7,8].map(n=>`<option value="${n}" ${Number(values.guests||1)===n?'selected':''}>${n} guest${n>1?'s':''}</option>`).join('')}</select></div>
+      <div class="search-field"><label>Property type</label><select name="type"><option value="all">Any type</option>${types.map(t=>`<option ${values.type===t?'selected':''}>${esc(t)}</option>`).join('')}</select></div>
+      <button class="btn btn-primary search-submit">Search places →</button>
+    </form>`;
+  }
+  async function loadListings(query={}) {
+    const qs=new URLSearchParams();
+    Object.entries(query).forEach(([k,v])=>{if(v!==''&&v!==null&&v!==undefined)qs.set(k,String(v));});
+    const result=await api(`/listings${qs.toString()?`?${qs}`:''}`);
+    state.listings=result.items||[];state.total=result.total||0;state.page=result.page||1;
+    return result;
+  }
+  async function renderHome() {
+    const app=$('#app');
+    const result=await loadListings({limit:24,sort:'recommended'});
+    const popular=[...state.listings].sort((a,b)=>Number(b.is_featured)-Number(a.is_featured)||b.rating-a.rating).slice(0,3);
+    const verified=state.listings.filter(x=>x.host_verified).slice(0,3);
+    const budget=state.listings.filter(x=>x.monthly_rent<5000).slice(0,3);
+    app.innerHTML=`<section class="hero"><div class="hero-content"><div class="eyebrow">YOUR NEXT ADDRESS IN DAVAO CITY</div><h1>Find a place that feels like yours.</h1><p>Discover carefully selected bedspaces, rooms, studios, apartments, houses, and condos across Davao.</p>${searchForm({})}<div class="hero-note">✓ Verified hosts&nbsp;&nbsp; · &nbsp;₱ Philippine peso pricing&nbsp;&nbsp; · &nbsp; Clear reservation status</div></div></section>
+      <div class="container"><section class="section"><div class="section-head"><div><h2>Explore by stay type</h2><p>Find the right space for your next chapter.</p></div></div>${categoryChips('all')}</section>
+      <section class="section"><div class="section-head"><div><h2>Popular in Davao City</h2><p>Places renters are looking at right now.</p></div><a class="text-link" href="/explore.html">See all places →</a></div><div class="listing-grid">${popular.length?popular.map(listingCard).join(''):'<div class="empty-state">No published listings yet.</div>'}</div></section>
+      <section class="section"><div class="split-feature"><div class="feature-panel"><div><div class="eyebrow">A MORE TRUSTED RENTAL EXPERIENCE</div><h3>Book with more confidence.</h3><p>Hosts complete ID verification, reservations have clear statuses, and payment receipts stay available in My Trips.</p></div><a class="btn btn-outline" style="width:max-content" href="/explore.html">Explore Davao homes</a></div><div class="feature-side"><div class="eyebrow" style="color:#a77a4a">FOR PROPERTY OWNERS</div><h3>Have a space to share?</h3><p>Reach students, professionals, and families looking for their next home in Davao City.</p><a class="text-link" href="/host.html">Become a BOARDz host →</a></div></div></section>
+      <section class="section"><div class="section-head"><div><h2>Verified hosts</h2><p>Listings managed by ID-verified hosts.</p></div><a href="/explore.html?verified_host=1" class="text-link">Explore verified places →</a></div><div class="listing-grid">${verified.length?verified.map(listingCard).join(''):'<div class="empty-state">Verified listings will appear here.</div>'}</div></section>
+      <section class="section"><div class="section-head"><div><h2>Under ₱5,000 per month</h2><p>Affordable options for students and young professionals.</p></div><a href="/explore.html?max_price=5000" class="text-link">See budget stays →</a></div><div class="listing-grid">${budget.length?budget.map(listingCard).join(''):'<div class="empty-state">No budget listings are available right now.</div>'}</div></section></div>`;
+  }
+  function readExploreFilters() {
+    return {
+      q:params.get('q')||'',type:params.get('type')||'all',barangay:params.get('barangay')||'all',
+      min_price:params.get('min_price')||0,max_price:params.get('max_price')||25000,
+      rating:params.get('rating')||0,verified_host:params.get('verified_host')||'',amenities:params.get('amenities')||'',sort:params.get('sort')||'recommended',
+      check_in:params.get('check_in')||'',check_out:params.get('check_out')||'',guests:params.get('guests')||1,page:params.get('page')||1,
+    };
+  }
+  async function renderExplore() {
+    const filters=readExploreFilters();state.selectedType=filters.type;
+    const [{items:amenityItems=[]},result]=await Promise.all([api('/amenities'),loadListings({...filters,limit:12})]);
+    const items=result.items||[];
+    const selectedAmenities=filters.amenities?filters.amenities.split(','):[];
+    const filterPanel=`<aside class="filter-panel" id="filter-panel"><div class="filter-title">Filter places <button class="btn btn-quiet btn-small" style="float:right" data-action="filter-close">✕</button></div>
+      <form data-form="filters"><div class="filter-group"><h4>Location</h4><select name="barangay">${['all',...barangays].map(b=>`<option value="${esc(b)}" ${filters.barangay===b?'selected':''}>${b==='all'?'All barangays':esc(b)}</option>`).join('')}</select></div>
+      <div class="filter-group"><h4>Monthly price</h4><label>Minimum</label><input type="number" name="min_price" min="0" step="500" value="${esc(filters.min_price)}"><label>Maximum: ₱${esc(filters.max_price)}</label><input type="range" name="max_price" min="1000" max="30000" step="500" value="${esc(filters.max_price)}"></div>
+      <div class="filter-group"><h4>Property type</h4>${types.map(t=>`<label><input type="radio" name="type" value="${esc(t)}" ${filters.type===t?'checked':''}> ${esc(t)}</label>`).join('')}<label><input type="radio" name="type" value="all" ${filters.type==='all'?'checked':''}> Any type</label></div>
+      <div class="filter-group"><h4>Amenities</h4><div class="amenity-filter-list">${amenityItems.slice(0,20).map(a=>`<label><input type="checkbox" name="amenities" value="${esc(a.id)}" ${selectedAmenities.includes(a.id)?'checked':''}> ${esc(a.name)}</label>`).join('')}</div></div>
+      <div class="filter-group"><h4>Guest rating</h4><select name="rating"><option value="0">Any rating</option>${[3,4,4.5].map(r=>`<option value="${r}" ${Number(filters.rating)===r?'selected':''}>${r}+ stars</option>`).join('')}</select></div>
+      <div class="filter-group"><label><input type="checkbox" name="verified_host" value="1" ${filters.verified_host==='1'?'checked':''}> Verified host only</label></div>
+      <button class="btn btn-primary btn-block">Apply filters</button></form></aside>`;
+    $('#app').innerHTML=`<div class="container"><div class="page-heading"><div class="eyebrow" style="color:var(--teal)">BOARDz COLLECTION</div><h1>Explore places in Davao City</h1><p>Compare monthly rent, location, amenities, and availability before you reserve.</p></div>${verifyBanner()}${categoryChips(filters.type)}
+      <div class="results-layout">${filterPanel}<section><div class="results-toolbar"><div class="results-count">${result.total} places found</div><div style="display:flex;gap:8px;align-items:center"><button class="btn btn-outline btn-small mobile-filter-btn" data-action="filter-open">☷ Filters</button><label class="inline-note">Sort by <select class="sort-select" data-change="sort"><option value="recommended" ${filters.sort==='recommended'?'selected':''}>Recommended</option><option value="price_asc" ${filters.sort==='price_asc'?'selected':''}>Price low → high</option><option value="top_rated" ${filters.sort==='top_rated'?'selected':''}>Top rated</option><option value="newest" ${filters.sort==='newest'?'selected':''}>Newest</option></select></label></div></div>
+      <div class="listing-grid">${items.length?items.map(listingCard).join(''):'<div class="empty-state" style="grid-column:1/-1"><div class="empty-icon">⌂</div><h3>No places match those filters</h3><p>Try another barangay, a wider budget, or different dates.</p><a class="btn btn-outline" href="/explore.html">Clear filters</a></div>'}</div>
+      ${result.pages>1?`<div style="display:flex;justify-content:center;gap:8px;margin:24px 0">${Array.from({length:result.pages},(_,i)=>`<button class="btn ${result.page===i+1?'btn-primary':'btn-outline'} btn-small" data-action="page" data-page="${i+1}">${i+1}</button>`).join('')}</div>`:''}</section></div></div>`;
+  }
+  async function renderListing() {
+    const id=params.get('id');if(!id){$('#app').innerHTML='<div class="container section"><div class="empty-state"><h3>Choose a listing to view</h3><a href="/explore.html" class="btn btn-primary">Explore places</a></div></div>';return;}
+    const {item}=await api(`/listings/${encodeURIComponent(id)}`);state.listing=item;
+    const photos=(item.photos||[]).length?item.photos:[{url:item.cover_url||fallbackPhotos[0],alt:item.title}];
+    while(photos.length<5)photos.push(photos[photos.length-1]);
+    const reviewCounts=[5,4,3,2,1].map(r=>({r,count:item.reviews.filter(v=>Math.round(Number(v.rating))===r).length}));
+    const maxReview=Math.max(1,...reviewCounts.map(v=>v.count));
+    $('#app').innerHTML=`<div class="container detail-layout"><div><div class="gallery">${photos.slice(0,5).map((p,i)=>`<button data-action="lightbox" data-src="${esc(p.url)}" aria-label="View photo ${i+1}"><img src="${esc(p.url)}" alt="${esc(p.alt||item.title)}"></button>`).join('')}</div>
+      <div class="detail-title-row"><div><div class="eyebrow" style="color:var(--teal)">${esc(item.property_type)} · DAVAO CITY</div><h1>${esc(item.title)}</h1><div class="detail-sub">${esc(item.street)}, ${esc(item.barangay)}, Davao City, Philippines</div><div style="margin-top:8px"><span class="rating">${item.review_count?Number(item.rating).toFixed(1):'New'}</span> <span class="muted">${item.review_count?`${item.review_count} reviews`:'No reviews yet'}</span> ${item.host_verified?'<span class="verified" style="margin-left:9px">✓ Verified Host</span>':''}</div></div><div class="detail-actions"><button class="btn btn-outline btn-small" data-action="favorite" data-id="${esc(item.id)}">${item.is_favorite?'♥ Saved':'♡ Save'}</button><button class="btn btn-outline btn-small" data-action="share">↗ Share</button></div></div>
+      <nav class="anchor-nav"><a href="#overview">Overview</a><a href="#amenities">Amenities</a><a href="#availability">Availability</a><a href="#reviews">Reviews</a><a href="#host">Host</a></nav>
+      ${verifyBanner()}
+      <section class="detail-section" id="overview"><h2>About this place</h2><p>${esc(item.description)}</p><div class="amenity-line"><span>♙ Up to ${item.max_guests} guests</span><span>▣ ${item.bedrooms} bedroom(s)</span><span>♧ ${item.bathrooms} bathroom(s)</span></div></section>
+      <section class="detail-section" id="amenities"><h2>What this place offers</h2><div class="amenity-grid">${(item.amenities||[]).map(a=>`<div class="amenity-item"><span class="amenity-icon">✦</span>${esc(a.name)}</div>`).join('')||'<p class="muted">Amenities have not been listed yet.</p>'}</div></section>
+      <section class="detail-section" id="availability"><h2>Availability</h2>${availabilityMarkup(item)}<p class="inline-note">Availability is calculated from confirmed, reserved, and unexpired On Hold reservations.</p><div class="calendar-ranges">${(item.availability.booked_ranges||[]).map(r=>`<span>${fmtDate(r.start_date)} – ${fmtDate(r.end_date)}</span>`).join('')}</div></section>
+      <section class="detail-section" id="reviews"><h2>Guest reviews</h2><div class="review-summary"><div class="review-score"><strong>${item.review_count?Number(item.rating).toFixed(1):'—'}</strong><div class="muted">${item.review_count} reviews</div></div><div>${reviewCounts.map(v=>`<div class="rating-row"><span>${v.r} stars</span><div class="rating-track"><span style="width:${v.count/maxReview*100}%"></span></div><span>${v.count}</span></div>`).join('')}</div></div>${item.reviews.length?item.reviews.map(r=>`<div class="review-card"><strong>${esc(r.renter_name)}</strong> <span class="rating">${Number(r.rating).toFixed(1)}</span><div class="inline-note">${fmtDate(r.created_at)}</div><p><strong>${esc(r.title||'Guest review')}</strong><br>${esc(r.body)}</p></div>`).join(''):'<p class="muted">No guest reviews yet. Reviews are available after a confirmed stay has ended.</p>'}</section>
+      <section class="detail-section" id="host"><h2>Your host</h2><div class="host-card"><div class="host-avatar">${esc((item.host_name||'H').charAt(0))}</div><div><strong>${esc(item.host_name)}</strong><div class="inline-note">${item.host_verified?'<span class="verified">✓ Identity verified host</span>':'Host verification pending'}</div></div></div><p class="inline-note">Messaging is available to verified users with a reservation for this property.</p></section>
+      </div><aside class="booking-card"><div class="booking-price">${peso(item.monthly_rent)} <small>/ month</small></div><div class="muted" style="font-size:11px;margin:3px 0 8px">Monthly rent · Philippine peso</div>${availabilityMarkup(item)}<form data-form="reserve" id="reserve-form"><label>Check-in</label><input type="date" name="start_date" min="${today()}" required value="${esc(params.get('check_in')||'')}"><label>Check-out</label><input type="date" name="end_date" min="${today()}" required value="${esc(params.get('check_out')||'')}"><label>Guests</label><select name="guests">${Array.from({length:item.max_guests},(_,i)=>`<option value="${i+1}">${i+1} guest${i?'s':''}</option>`).join('')}</select><div class="price-lines"><div class="price-line"><span>Rent per month</span><strong>${peso(item.monthly_rent)}</strong></div><div class="price-line"><span>Service fee</span><strong>₱350</strong></div><div class="price-total">Total depends on stay length</div></div><button class="btn btn-primary btn-block" style="margin-top:15px">Reserve this place</button></form><p class="inline-note" style="text-align:center;margin:10px 0 0">No payment is charged before checkout.</p></aside></div>
+      <div class="mobile-reserve"><div><strong>${peso(item.monthly_rent)} <small>/ month</small></strong><small>${item.availability.status==='Booked'?'Currently booked':'Available today'}</small></div><button class="btn btn-primary" data-action="scroll-reserve">Reserve</button></div>`;
+  }
+  function authModal() {
+    $('#modal-root').innerHTML=`<div class="modal-backdrop" data-action="modal-backdrop"><div class="modal-card"><div class="modal-top"><h2>Welcome to BOARDz</h2><button class="modal-close" data-action="close-modal">×</button></div><p class="muted">Log in to save places, manage trips, and contact verified hosts.</p><form data-form="login-modal" class="auth-form"><div class="form-group"><label class="form-label">Email</label><input class="form-control" type="email" name="email" required autocomplete="email"></div><div class="form-group"><label class="form-label">Password</label><input class="form-control" type="password" name="password" required autocomplete="current-password"></div><button class="btn btn-primary btn-block">Log in</button></form><p class="auth-switch">New to BOARDz? <a href="/auth.html?mode=register">Create an account</a></p></div></div>`;
+  }
+  function renderAuth() {
+    const register=params.get('mode')==='register';
+    $('#app').innerHTML=`<div class="auth-layout"><aside class="auth-aside"><div class="eyebrow">WELCOME TO BOARDz</div><h1>${register?'A better place to start your next stay.':'Come back to a place that feels right.'}</h1><p>Find trusted rooms and homes around Davao City with transparent monthly pricing and clear reservation records.</p><div style="margin-top:22px;color:#d7eae6;font-size:12px">✓ ID-verified hosts &nbsp; ✓ Secure reservations &nbsp; ✓ Printable receipts</div></aside><section class="auth-form-side"><div class="auth-form"><h2>${register?'Create your account':'Log in to BOARDz'}</h2><p>${register?'Every new renter and host completes identity verification before using booking features.':'Access your saved places, trips, and messages.'}</p>
+      ${register?`<form data-form="register" enctype="multipart/form-data"><div class="form-grid"><div class="form-group full"><label class="form-label">Full name</label><input class="form-control" name="full_name" required maxlength="120" autocomplete="name" placeholder="Juan Dela Cruz"></div><div class="form-group"><label class="form-label">Email address</label><input class="form-control" type="email" name="email" required autocomplete="email"></div><div class="form-group"><label class="form-label">PH mobile number</label><input class="form-control" name="phone" required pattern="09[0-9]{9}" placeholder="09XXXXXXXXX"></div><div class="form-group"><label class="form-label">Password</label><input class="form-control" type="password" name="password" required minlength="10" autocomplete="new-password"></div><div class="form-group"><label class="form-label">Account type</label><select class="form-control" name="account_type"><option value="renter">Renter</option><option value="host">Host</option></select></div><div class="form-group"><label class="form-label">Government ID type</label><select class="form-control" name="id_type" required>${['PhilSys',"Driver's License",'Passport','UMID','SSS',"Voter's",'PRC'].map(x=>`<option>${esc(x)}</option>`).join('')}</select></div><div class="form-group"><label class="form-label">ID number</label><input class="form-control" name="id_number" required maxlength="80"></div><div class="form-group"><label class="form-label">ID photo (JPG/PNG, max 3 MB)</label><input class="form-control" type="file" name="id_photo" required accept="image/jpeg,image/png"></div><div class="form-group full"><label class="form-label">Selfie holding your ID (JPG/PNG, max 3 MB)</label><input class="form-control" type="file" name="selfie_photo" required accept="image/jpeg,image/png"><div class="form-help">Your ID images are stored in a private bucket. Only authorized admins can open short-lived review links.</div></div></div><label class="inline-note"><input type="checkbox" required> I confirm these details are accurate and consent to identity verification.</label><button class="btn btn-primary btn-block" style="margin-top:16px">Create account & submit ID</button></form>`:`<form data-form="login"><div class="form-group"><label class="form-label">Email address</label><input class="form-control" name="email" type="email" required autocomplete="email"></div><div class="form-group"><label class="form-label">Password</label><input class="form-control" name="password" type="password" required autocomplete="current-password"></div><button class="btn btn-primary btn-block">Log in</button></form><div class="otp-note">Demo accounts after loading <code>seed.sql</code>:<br><strong>admin@boardz.ph</strong>, <strong>host@boardz.ph</strong>, <strong>renter@boardz.ph</strong><br>Password for all three: <code>BoardzDemo!2026</code></div>`}
+      <div class="auth-switch">${register?'Already have an account?':'New to BOARDz?'} <a href="${register?'/auth.html':'/auth.html?mode=register'}">${register?'Log in':'Create an account'}</a></div></div></section></div>`;
+  }
+  function statusBadge(status) { const cls=String(status||'').toLowerCase().replaceAll(' ','-');return `<span class="status-badge ${esc(cls)}">${esc(status)}</span>`; }
+  async function renderCheckout() {
+    const reservationId=params.get('reservation');
+    if(!reservationId){$('#app').innerHTML='<div class="container section"><div class="empty-state"><h3>No reservation selected</h3><a href="/explore.html" class="btn btn-primary">Explore places</a></div></div>';return;}
+    const {items=[]}=await api('/reservations');
+    const r=items.find(x=>x.id===reservationId);
+    if(!r){$('#app').innerHTML='<div class="container section"><div class="empty-state"><h3>Reservation not found</h3><a href="/trips.html" class="btn btn-primary">View My Trips</a></div></div>';return;}
+    const months=Number(r.months||1),total=Number(r.total_amount||0);
+    const isConfirmed=r.status==='Confirmed',isWaiting=r.status==='On Hold',isCancelled=r.status==='Cancelled';
+    const codPending=r.status==='Reserved'&&r.payment_status==='Pending'&&r.provider==='COD';
+    let actionPanel='';
+    if(isConfirmed){
+      actionPanel=`<div class="verify-banner" style="background:var(--success-soft);border-color:#d4eadc;color:var(--success)"><strong>Your reservation is confirmed.</strong><span>Payment has been recorded. Keep your receipt for your move-in.</span></div>${r.receipt_id?`<a class="btn btn-primary" href="/receipt.html?id=${encodeURIComponent(r.receipt_id)}">View official receipt</a>`:''}<a class="btn btn-outline" style="margin-left:8px" href="/trips.html">Go to My Trips</a>`;
+    } else if(isCancelled){
+      actionPanel=`<div class="verify-banner"><strong>This reservation has been cancelled.</strong><span>The dates have been released. Any successful simulated payment was marked Refunded.</span></div><a class="btn btn-primary" href="/explore.html">Explore other places</a>`;
+    } else if(isWaiting){
+      actionPanel=`<div class="otp-note" id="hold-countdown"><strong>On Hold · Waiting for host acceptance</strong><br>Your dates are temporarily held. The host must accept this request before payment is available.<div>Expires ${r.expires_at?new Date(r.expires_at).toLocaleString('en-PH'):'within 24 hours'} <strong id="countdown-value"></strong></div></div><a class="btn btn-outline" href="/trips.html">View this request in My Trips</a>`;
+    } else if(codPending){
+      actionPanel=`<div class="otp-note"><strong>COD selected · Payment pending</strong><br>Your host will confirm the payment after collecting cash on move-in.</div>${r.receipt_id?`<a class="btn btn-primary" href="/receipt.html?id=${encodeURIComponent(r.receipt_id)}">View COD receipt</a>`:''}<a class="btn btn-outline" style="margin-left:8px" href="/trips.html">Go to My Trips</a>`;
+    } else {
+      actionPanel=`${r.payment_status==='Failed'?'<div class="verify-banner"><strong>Previous payment attempt failed.</strong><span>You can try another simulated payment method.</span></div>':''}<div class="otp-note">The host accepted your request. Complete payment to confirm the reservation.</div>
+      <form data-form="payment" data-reservation="${esc(r.id)}"><div class="form-group"><label class="form-label">Payment method</label><select class="form-control" name="payment_method" id="payment-method"><option value="Online">Online payment (simulated)</option><option value="COD">Cash on arrival / move-in (COD)</option></select></div><div id="online-fields"><div class="form-group"><label class="form-label">Payment provider</label><select class="form-control" name="provider"><option>GCash</option><option>Maya</option><option>PayPal</option></select></div><div class="form-group"><label class="form-label">Mobile number (GCash / Maya)</label><input class="form-control" name="mobile" placeholder="09XXXXXXXXX" pattern="09[0-9]{9}"></div><div class="form-group"><label class="form-label">Demo OTP</label><input class="form-control" name="otp" inputmode="numeric" maxlength="6" placeholder="123456" value="123456"></div><div class="otp-note">Sandbox simulation only. Use OTP <strong>123456</strong> to simulate success. Any other value records a failed payment. No real money is charged.</div></div><div id="cod-fields" class="hidden"><div class="otp-note">Your reservation stays <strong>Reserved</strong>. Pay the host on move-in. A receipt is created now and updated to PAID after the host confirms collection.</div></div><button class="btn btn-primary btn-block" style="margin-top:17px">Confirm payment choice</button></form>`;
+    }
+    $('#app').innerHTML=`<div class="container"><div class="page-heading"><div class="eyebrow" style="color:var(--teal)">SECURE CHECKOUT</div><h1>${isConfirmed?'Reservation confirmed':isCancelled?'Reservation cancelled':'Complete your reservation'}</h1><p>${isWaiting?'Your dates are temporarily held while the host reviews your request.':r.status==='Reserved'?'The host accepted your request. Choose a payment method to complete confirmation.':'Review your reservation status and payment details.'}</p></div><div class="stepper"><div class="step done"><span>✓</span>Your details</div><div class="step-line"></div><div class="step ${isConfirmed?'done':isCancelled?'':'active'}"><span>${isConfirmed?'✓':'2'}</span>Payment</div><div class="step-line"></div><div class="step ${isConfirmed?'active':''}"><span>3</span>Confirmation</div></div>
+      <div class="checkout-layout"><section><div class="panel"><h2>${isConfirmed?'Payment complete':isCancelled?'Reservation closed':isWaiting?'Waiting for host':'Payment'}</h2><p class="muted">${esc(r.listing_title)} · ${fmtDate(r.start_date)} – ${fmtDate(r.end_date)}</p>${actionPanel}</div></section>
+      <aside class="summary-card"><h3>Price summary</h3><div class="inline-note">Reservation ${esc(r.id)}</div><h4 style="color:var(--navy);margin:10px 0">${esc(r.listing_title)}</h4><div class="price-line"><span>${peso(r.monthly_rent)} × ${months} month(s)</span><strong>${peso(Number(r.monthly_rent)*months)}</strong></div><div class="price-line"><span>Service fee</span><strong>${peso(r.service_fee)}</strong></div><div class="price-line"><span>Guests</span><strong>${r.guests}</strong></div><div class="price-line"><span>Dates</span><strong>${fmtDate(r.start_date)} – ${fmtDate(r.end_date)}</strong></div><div class="price-line"><span>Reservation status</span><strong>${esc(r.status)}</strong></div><div class="price-total">Total <span style="float:right">${peso(total)}</span></div></aside></div></div>`;
+    if(isWaiting&&r.expires_at)startCountdown(r.expires_at);
+  }
+  function startCountdown(expiresAt) {
+    if(state.timer)clearInterval(state.timer);
+    const tick=()=>{const el=$('#countdown-value');if(!el)return;const left=Math.max(0,new Date(expiresAt).getTime()-Date.now());const h=Math.floor(left/3600000),m=Math.floor(left%3600000/60000),s=Math.floor(left%60000/1000);el.textContent=`· ${h}h ${m}m ${s}s remaining`;if(left===0)el.textContent='· expired';};tick();state.timer=setInterval(tick,1000);
+  }
+  async function renderTrips() {
+    const {items=[]}=await api('/reservations');
+    const now=today();
+    const filtered=items.filter(r=>state.tripTab==='cancelled'?r.status==='Cancelled':state.tripTab==='upcoming'?r.status!=='Cancelled'&&r.end_date>=now:r.status!=='Cancelled'&&r.end_date<now);
+    $('#app').innerHTML=`<div class="container"><div class="page-heading"><div class="eyebrow" style="color:var(--teal)">YOUR BOARDz ACCOUNT</div><h1>My Trips</h1><p>Keep track of your reservations, payments, and receipts.</p></div>${verifyBanner()}<div class="trip-tabs">${[['upcoming','Upcoming'],['past','Past'],['cancelled','Cancelled']].map(([key,label])=>`<button class="tab-btn ${state.tripTab===key?'active':''}" data-action="trip-tab" data-tab="${key}">${label}</button>`).join('')}</div>
+      ${filtered.length?filtered.map(r=>`<article class="trip-card"><img src="${esc(fallbackPhotos[0])}" alt="${esc(r.listing_title)}"><div><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">${statusBadge(r.status)} ${r.payment_status?statusBadge(r.payment_status):''}</div><h3>${esc(r.listing_title)}</h3><div class="trip-info">${esc(r.street)}, ${esc(r.barangay)}, Davao City</div><div class="trip-info">${fmtDate(r.start_date)} – ${fmtDate(r.end_date)} · ${r.months} month(s) · ${r.guests} guest(s)</div><div class="trip-info">${r.renter_id===state.user?.id?'Host: '+esc(r.host_name):'Renter: '+esc(r.renter_name)} · ${peso(r.total_amount)}</div></div><div class="trip-actions">${r.receipt_id?`<a class="btn btn-outline btn-small" href="/receipt.html?id=${encodeURIComponent(r.receipt_id)}">View receipt</a>`:''}${r.status!=='Cancelled'?`<button class="btn btn-danger btn-small" data-action="cancel-reservation" data-id="${esc(r.id)}">Cancel</button>`:''}${r.status==='Confirmed'&&r.end_date<now&&r.renter_id===state.user?.id?`<button class="btn btn-outline btn-small" data-action="review" data-id="${esc(r.id)}" data-listing="${esc(r.listing_id)}">Write review</button>`:''}${r.status==='On Hold'?'<span class="status-badge on-hold">Awaiting host acceptance</span>':''}${r.status==='Reserved'&&!(r.payment_method==='COD'&&r.payment_status==='Pending')?`<a class="btn btn-primary btn-small" href="/checkout.html?reservation=${encodeURIComponent(r.id)}">Continue payment</a>`:''}</div></article>`).join(''):'<div class="empty-state"><div class="empty-icon">▣</div><h3>No trips in this section</h3><p>Your reservations will appear here once you start booking a place.</p><a class="btn btn-primary" href="/explore.html">Explore places</a></div>'}</div>`;
+  }
+  async function renderSaved() {
+    const {items=[]}=await api('/favorites');
+    $('#app').innerHTML=`<div class="container"><div class="page-heading"><div class="eyebrow" style="color:var(--teal)">YOUR SHORTLIST</div><h1>Saved places</h1><p>Keep your favourite Davao rentals together while you compare.</p></div>${items.length?`<div class="listing-grid">${items.map(listingCard).join('')}</div>`:'<div class="empty-state"><div class="empty-icon">♡</div><h3>No saved places yet</h3><p>Tap the heart on any listing to keep it here.</p><a class="btn btn-primary" href="/explore.html">Explore rentals</a></div>'}</div>`;
+  }
+  async function renderMessages() {
+    const qListing=params.get('listing_id'),qWith=params.get('with_user');
+    if(qListing&&qWith){await post('/messages/read',{listing_id:qListing,with_user:qWith});const {items=[]}=await api(`/messages?listing_id=${encodeURIComponent(qListing)}&with_user=${encodeURIComponent(qWith)}`);const other=items[0]?.from_user_id===state.user.id?items[0]?.to_name:items[0]?.from_name;state.conversation={listing:qListing,with:qWith};
+      $('#app').innerHTML=`<div class="container"><div class="page-heading"><h1>Messages</h1><p>Keep booking conversations on BOARDz.</p></div><div class="conversation-layout"><aside class="conversation-list"><a class="btn btn-quiet btn-small" href="/messages.html">← Inbox</a><p class="muted">Conversation</p></aside><section class="conversation-pane"><div class="conversation-head">${esc(other||'BOARDz conversation')}</div><div class="conversation-thread" id="thread">${items.map(m=>`<div class="message-bubble ${m.from_user_id===state.user.id?'mine':''}"><strong>${esc(m.from_name)}</strong><br>${esc(m.body)}<div class="inline-note">${new Date(m.created_at).toLocaleString('en-PH')}</div></div>`).join('')||'<p class="muted">No messages yet.</p>'}</div><form class="message-compose" data-form="message" data-listing="${esc(qListing)}" data-to="${esc(qWith)}"><textarea name="body" required maxlength="2000" placeholder="Write a message…"></textarea><button class="btn btn-primary">Send</button></form></section></div></div>`;$('#thread').scrollTop=$('#thread').scrollHeight;return;}
+    const {items=[]}=await api('/messages');state.inbox=items;
+    $('#app').innerHTML=`<div class="container"><div class="page-heading"><h1>Messages</h1><p>Contact hosts and renters about your reservations.</p></div>${items.length?`<div class="panel">${items.map(m=>`<a class="host-card" style="margin:8px 0" href="/messages.html?listing_id=${encodeURIComponent(m.listing_id)}&with_user=${encodeURIComponent(m.other_user_id)}"><div class="host-avatar">${esc((m.other_name||'?').charAt(0))}</div><div style="flex:1"><strong>${esc(m.other_name)}</strong><div class="inline-note">${esc(m.listing_title)}</div><div class="muted" style="font-size:11px">${esc(m.body)}</div></div>${Number(m.unread_count)>0?`<span class="status-badge confirmed">${m.unread_count} new</span>`:''}</a>`).join('')}</div>`:'<div class="empty-state"><div class="empty-icon">✉</div><h3>Your inbox is clear</h3><p>Once you have a reservation, you can message your host or renter here.</p><a href="/explore.html" class="btn btn-primary">Explore places</a></div>'}</div>`;
+  }
+  async function renderHost() {
+    if(!state.user){authModal();return;}
+    if(state.user.role!=='host'&&state.user.role!=='admin'){$('#app').innerHTML=`<div class="container section">${verifyBanner()}<div class="empty-state"><h3>Host access required</h3><p>Sign up as a host and complete ID verification before publishing or managing rental listings.</p><a class="btn btn-primary" href="/auth.html?mode=register">Create a host account</a></div></div>`;return;}
+    if(state.user.verification_status!=='Verified'&&state.user.role!=='admin'){$('#app').innerHTML=`<div class="container section">${verifyBanner()}<div class="empty-state"><h3>Host tools unlock after verification</h3><p>Your ID submission is in the admin review queue. You can explore BOARDz while it is pending.</p></div></div>`;return;}
+    const data=await api('/host/dashboard');const s=data.stats||{},rs=data.reservation_stats||{};
+    $('#app').innerHTML=`<div class="container"><div class="page-heading"><div class="eyebrow" style="color:var(--teal)">HOST WORKSPACE</div><h1>Host dashboard</h1><p>Manage your properties, reservation requests, and move-in payments.</p></div>${verifyBanner()}<div class="dashboard-stats"><div class="stat-card"><span>Active listings</span><strong>${s.listing_count||0}</strong></div><div class="stat-card"><span>Monthly listed value</span><strong>${peso(s.monthly_value)}</strong></div><div class="stat-card"><span>On Hold</span><strong>${rs.on_hold||0}</strong></div><div class="stat-card"><span>Reserved / Confirmed</span><strong>${Number(rs.reserved||0)+Number(rs.confirmed||0)}</strong></div></div>
+      <div class="section-head"><div><h2>Your listings</h2><p>Only you and authorized admins can manage these properties.</p></div><button class="btn btn-primary" data-action="new-listing">＋ Add a place</button></div>
+      ${data.listings.length?`<div class="listing-grid">${data.listings.map(listingCard).join('')}</div>`:'<div class="empty-state"><h3>No listings yet</h3><p>Publish your first Davao City rental to get started.</p><button class="btn btn-primary" data-action="new-listing">Add your first listing</button></div>'}
+      <section class="section"><div class="section-head"><div><h2>Reservation requests</h2><p>Accept holds, cancel when necessary, and confirm COD payments.</p></div></div>${data.reservations.length?`<div class="data-table-wrap"><table class="data-table"><thead><tr><th>Listing / renter</th><th>Dates</th><th>Total</th><th>Status</th><th>Actions</th></tr></thead><tbody>${data.reservations.map(r=>`<tr><td><strong>${esc(r.listing_title)}</strong><br>${esc(r.renter_name)}</td><td>${fmtDate(r.start_date)} – ${fmtDate(r.end_date)}</td><td>${peso(r.total_amount)}</td><td>${statusBadge(r.status)}</td><td><div class="table-actions">${r.status==='On Hold'?`<button class="btn btn-primary btn-small" data-action="accept-reservation" data-id="${esc(r.id)}">Accept</button>`:''}${r.status==='Reserved'&&r.payment_method==='COD'?`<button class="btn btn-primary btn-small" data-action="cod-paid" data-id="${esc(r.id)}">Mark COD paid</button>`:''}${r.status!=='Cancelled'?`<button class="btn btn-danger btn-small" data-action="cancel-reservation" data-id="${esc(r.id)}">Cancel</button>`:''}<a class="btn btn-outline btn-small" href="/messages.html">Messages</a></div></td></tr>`).join('')}</tbody></table></div>`:'<div class="empty-state">No reservation requests yet.</div>'}</section></div>`;
+  }
+  async function renderAdmin() {
+    if(state.user?.role!=='admin'){$('#app').innerHTML='<div class="container section"><div class="empty-state"><h3>Admin access required</h3><p>Sign in with the seeded administrator account after loading the database.</p><a class="btn btn-primary" href="/auth.html">Admin login</a></div></div>';return;}
+    const {stats}=await api('/admin/stats');
+    let body='';
+    if(state.adminTab==='overview') body=`<div class="panel"><h2>Platform overview</h2><p class="muted">BOARDz reservations, verification, and simulated payment activity.</p><div class="inline-note">Use the admin tabs to review ID uploads and inspect the relational transaction records.</div></div>`;
+    if(state.adminTab==='verifications') {const verificationData=await api(`/admin/verifications?page=${state.verificationPage}`);const items=verificationData.items||[];body=(items.map(v=>`<article class="verification-card"><div><div style="display:flex;gap:9px;align-items:center;flex-wrap:wrap">${statusBadge(v.status)} <strong>${esc(v.full_name)}</strong></div><div class="inline-note">${esc(v.email)} · ${esc(v.phone)} · ${esc(v.role)}</div><p class="trip-info">${esc(v.id_type)} · ID number: ${esc(v.id_number)}</p><div class="verification-images">${v.id_photo_url?`<a target="_blank" rel="noopener" href="${esc(v.id_photo_url)}"><img src="${esc(v.id_photo_url)}" alt="Government ID photo"></a>`:'<span class="inline-note">ID image unavailable (seed/demo record)</span>'}${v.selfie_photo_url?`<a target="_blank" rel="noopener" href="${esc(v.selfie_photo_url)}"><img src="${esc(v.selfie_photo_url)}" alt="Selfie holding ID"></a>`:'<span class="inline-note">Selfie unavailable (seed/demo record)</span>'}</div></div><div><label class="form-label">Rejection reason (required when rejecting)</label><input class="form-control" id="reason-${esc(v.id)}" placeholder="Reason, if rejected"><div class="table-actions" style="margin-top:10px"><button class="btn btn-primary btn-small" data-action="verify-id" data-id="${esc(v.id)}" data-status="Verified">Approve ID</button><button class="btn btn-danger btn-small" data-action="verify-id" data-id="${esc(v.id)}" data-status="Rejected">Reject</button></div></div></article>`).join('')||'<div class="empty-state">No ID verification records.</div>')+(verificationData.pages>1?`<div class="pagination"><span>Page ${verificationData.page} of ${verificationData.pages} · ${verificationData.total} verification records</span><div><button class="btn btn-outline btn-small" data-action="verification-page" data-page="${verificationData.page-1}" ${verificationData.page<=1?'disabled':''}>Previous</button><button class="btn btn-outline btn-small" data-action="verification-page" data-page="${verificationData.page+1}" ${verificationData.page>=verificationData.pages?'disabled':''}>Next</button></div></div>`:'');}
+    if(state.adminTab==='users'){const {items=[]}=await api('/admin/users');body=`<div class="data-table-wrap"><table class="data-table"><thead><tr><th>User</th><th>Contact</th><th>Role</th><th>Verification</th><th>Account</th></tr></thead><tbody>${items.map(u=>`<tr><td><strong>${esc(u.full_name)}</strong><br>${esc(u.id)}</td><td>${esc(u.email)}<br>${esc(u.phone)}</td><td><select class="field" data-change="user-role" data-id="${esc(u.id)}">${['renter','host','admin'].map(role=>`<option ${u.role===role?'selected':''}>${role}</option>`).join('')}</select></td><td>${statusBadge(u.verification_status)}</td><td>${u.is_active?'Active':'Disabled'} <button class="btn btn-outline btn-small" data-action="toggle-user" data-id="${esc(u.id)}" data-active="${u.is_active?'1':'0'}">${u.is_active?'Disable':'Enable'}</button></td></tr>`).join('')}</tbody></table></div>`;}
+    if(state.adminTab==='listings'){const {items=[]}=await api('/admin/listings');body=`<div class="data-table-wrap"><table class="data-table"><thead><tr><th>Property</th><th>Host</th><th>Monthly rent</th><th>Availability</th><th>Action</th></tr></thead><tbody>${items.map(l=>`<tr><td><strong>${esc(l.title)}</strong><br>${esc(l.barangay)} · ${esc(l.property_type)}</td><td>${esc(l.host_name)} ${l.host_verified?'✓':''}</td><td>${peso(l.monthly_rent)}</td><td>${esc(l.availability.status)}</td><td><a class="btn btn-outline btn-small" href="/listing.html?id=${encodeURIComponent(l.id)}">View</a><button class="btn btn-danger btn-small" data-action="archive-listing" data-id="${esc(l.id)}">Archive</button></td></tr>`).join('')}</tbody></table></div>`;}
+    if(state.adminTab==='reservations'){const {items=[]}=await api('/admin/reservations');body=`<div class="inline-note">Admin overrides are audited. Activating a reservation that overlaps another active booking is rejected by the database exclusion constraint; status overrides do not simulate a payment.</div><div class="data-table-wrap"><table class="data-table"><thead><tr><th>Reservation</th><th>Renter / host</th><th>Dates</th><th>Payment</th><th>Status</th><th>Actions</th></tr></thead><tbody>${items.map(r=>`<tr><td><strong>${esc(r.listing_title)}</strong><br>${esc(r.id)}</td><td>${esc(r.renter_name)}<br>${esc(r.host_name)}</td><td>${fmtDate(r.start_date)} – ${fmtDate(r.end_date)}</td><td>${esc(r.payment_status||'—')} · ${esc(r.provider||'—')}</td><td>${statusBadge(r.status)}</td><td><div class="table-actions">${r.status==='On Hold'?`<button class="btn btn-primary btn-small" data-action="accept-reservation" data-id="${esc(r.id)}">Accept</button>`:''}<select class="field" id="admin-status-${esc(r.id)}" aria-label="Override reservation status">${['Confirmed','Reserved','On Hold','Cancelled'].map(s=>`<option value="${s}" ${s===r.status?'selected':''}>${s}</option>`).join('')}</select><button class="btn btn-outline btn-small" data-action="admin-override-reservation" data-id="${esc(r.id)}">Override</button></div></td></tr>`).join('')}</tbody></table></div>`;}
+    if(state.adminTab==='payments'){const {items=[]}=await api('/admin/payments');body=`<div class="data-table-wrap"><table class="data-table"><thead><tr><th>Reference</th><th>Renter</th><th>Listing</th><th>Provider</th><th>Amount</th><th>Status</th></tr></thead><tbody>${items.map(p=>`<tr><td>${esc(p.reference_number)}</td><td>${esc(p.renter_name)}</td><td>${esc(p.listing_title)}</td><td>${esc(p.provider)}</td><td>${peso(p.amount)}</td><td>${statusBadge(p.status)}</td></tr>`).join('')}</tbody></table></div>`;}
+    if(state.adminTab==='concurrency') body=`<div class="panel"><h2>Reservation lock demonstration</h2><p class="muted">This fires two simultaneous requests for the same listing and dates. The listing row lock serializes the requests; the PostgreSQL exclusion constraint independently rejects the overlap.</p><form data-form="double-book"><div class="form-grid"><div class="form-group"><label class="form-label">Published listing</label><select class="form-control" name="listing_id" id="test-listing"></select></div><div class="form-group"><label class="form-label">Check-in</label><input class="form-control" type="date" name="start_date" required value="${addDays(500)}"></div><div class="form-group"><label class="form-label">Check-out</label><input class="form-control" type="date" name="end_date" required value="${addDays(530)}"></div></div><button class="btn btn-primary" style="margin-top:14px">Run two-session double-book test</button></form><div id="double-book-result" class="inline-note" style="margin-top:15px"></div><div class="otp-note">The single successful test reservation is inserted as On Hold and blocks these dates for 24 hours. Cancel that test reservation from the Reservations tab after your demonstration.</div></div>`;
+    if(state.adminTab==='stack-check') body=`<div class="panel"><h2>Vercel / Supabase stack verification</h2><p class="muted">This admin-only probe stores a marker in the database-backed PHP session, opens and rolls back a PostgreSQL transaction with <code>SELECT … FOR UPDATE</code>, and uploads one private test image to Supabase Storage.</p><form data-form="stack-check" enctype="multipart/form-data"><div class="form-group"><label class="form-label">Test image (JPG/PNG, up to 3 MB)</label><input class="form-control" type="file" name="probe_photo" accept="image/jpeg,image/png" required></div><button class="btn btn-primary" style="margin-top:14px">Run stack check</button></form><div id="stack-check-result" class="inline-note" style="margin-top:16px"></div></div>`;
+    $('#app').innerHTML=`<div class="container"><div class="page-heading"><div class="eyebrow" style="color:var(--teal)">SYSTEM MANAGEMENT</div><h1>Admin dashboard</h1><p>Manage users, identity verification, rental listings, reservations, and payment records.</p></div><div class="dashboard-stats"><div class="stat-card"><span>Users</span><strong>${stats.users}</strong></div><div class="stat-card"><span>Published listings</span><strong>${stats.listings}</strong></div><div class="stat-card"><span>Reservations</span><strong>${stats.reservations}</strong></div><div class="stat-card"><span>Pending ID reviews</span><strong>${stats.pending_verifications}</strong></div><div class="stat-card"><span>On Hold</span><strong>${stats.on_hold}</strong></div><div class="stat-card"><span>Paid payments</span><strong>${stats.paid_payments}</strong></div><div class="stat-card"><span>Paid transaction value</span><strong>${peso(stats.paid_total)}</strong></div></div>
+      <div class="admin-tabs">${[['overview','Overview'],['verifications','Verifications'],['users','Users'],['listings','Listings'],['reservations','Reservations'],['payments','Payments'],['concurrency','Double-book test'],['stack-check','Stack Check']].map(([key,label])=>`<button class="tab-btn ${state.adminTab===key?'active':''}" data-action="admin-tab" data-tab="${key}">${label}</button>`).join('')}</div>${body}</div>`;
+    if(state.adminTab==='concurrency'){const {items=[]}=await api('/admin/listings');const select=$('#test-listing');select.innerHTML=items.map(l=>`<option value="${esc(l.id)}">${esc(l.title)} — ${peso(l.monthly_rent)}</option>`).join('');}
+  }
+  async function renderReceipt() {
+    const id=params.get('id');if(!id){$('#app').innerHTML='<div class="container section"><div class="empty-state">Receipt ID is missing.</div></div>';return;}
+    const {receipt:r}=await api(`/receipts/${encodeURIComponent(id)}`);
+    $('#app').innerHTML=`<div class="container"><div class="receipt-paper"><div class="receipt-head"><div><div class="brand-word">BOARD<span>z</span></div><h1>Official booking receipt</h1><div class="inline-note">Davao City, Philippines</div></div><div style="text-align:right">${statusBadge(r.status)}<div class="inline-note" style="margin-top:7px">${fmtDate(r.issued_at)}</div></div></div><div class="receipt-row"><span>Receipt number</span><strong>${esc(r.receipt_number)}</strong></div><div class="receipt-row"><span>Reference code</span><strong>${esc(r.reference_code)}</strong></div><div class="receipt-row"><span>Reservation ID</span><strong>${esc(r.reservation_id)}</strong></div><div class="receipt-row"><span>Property</span><strong>${esc(r.listing_title)}</strong></div><div class="receipt-row"><span>Host</span><strong>${esc(r.host_name)}</strong></div><div class="receipt-row"><span>Renter</span><strong>${esc(r.renter_name)}</strong></div><div class="receipt-row"><span>Stay dates</span><strong>${fmtDate(r.start_date)} – ${fmtDate(r.end_date)}</strong></div><div class="receipt-row"><span>Payment method</span><strong>${esc(r.provider)} · ${esc(r.payment_method)}</strong></div><div class="receipt-row"><span>Payment reference</span><strong>${esc(r.payment_reference)}</strong></div><div class="receipt-row"><span>Issued</span><strong>${new Date(r.issued_at).toLocaleString('en-PH')}</strong></div><div class="receipt-total">Total: ${peso(r.amount)}</div><p class="muted" style="margin-top:18px">${r.payment_method==='COD'&&r.status!=='PAID'?'COD – to be paid on move-in. The receipt will show PAID after the host confirms collection.':r.status==='PAID'?'PAID · Simulated sandbox payment recorded.':'Payment is not yet complete.'}</p><div class="table-actions no-print" style="margin-top:25px"><button class="btn btn-primary" data-action="print">Print receipt</button><a class="btn btn-outline" href="/trips.html">Back to My Trips</a></div></div></div>`;
+  }
+  async function renderPage() {
+    renderHeader();renderFooter();
+    try {
+      if(page==='home') await renderHome();
+      else if(page==='explore') await renderExplore();
+      else if(page==='listing') await renderListing();
+      else if(page==='checkout') await renderCheckout();
+      else if(page==='trips') await renderTrips();
+      else if(page==='saved') await renderSaved();
+      else if(page==='messages') await renderMessages();
+      else if(page==='host') await renderHost();
+      else if(page==='admin') await renderAdmin();
+      else if(page==='auth') renderAuth();
+      else if(page==='receipt') await renderReceipt();
+      else await renderHome();
+    } catch(error) {
+      if(error.status===401 && ['trips','saved','messages','host'].includes(page)) { authModal();return; }
+      loadingError(error.message || 'Unable to load data from the BOARDz API.');
+    }
+  }
+  function navigateExplore(values={}) { const qs=new URLSearchParams();Object.entries(values).forEach(([k,v])=>{if(v!==''&&v!==undefined&&v!==null)qs.set(k,String(v));});location.href=`/explore.html${qs.toString()?`?${qs}`:''}`; }
+  async function handleSubmit(form) {
+    const kind=form.dataset.form;const fd=new FormData(form);
+    if(kind==='search'){const values=Object.fromEntries(fd.entries());navigateExplore(values);return;}
+    if(kind==='filters'){const values=Object.fromEntries(fd.entries());values.amenities=fd.getAll('amenities').join(',');navigateExplore({...values,verified_host:fd.has('verified_host')?'1':'',page:1});return;}
+    if(kind==='login'||kind==='login-modal'){
+      const data=await post('/auth/login',{email:fd.get('email'),password:fd.get('password')});state.user=data.user;state.csrf=data.csrf||state.csrf;toast('Welcome back!');if(kind==='login-modal')$('#modal-root').innerHTML='';location.href='/explore.html';return;
+    }
+    if(kind==='register'){
+      const idBytes=(fd.get('id_photo')?.size||0),selfieBytes=(fd.get('selfie_photo')?.size||0);if(idBytes>3*1024*1024||selfieBytes>3*1024*1024)throw new Error('Each ID image must be 3 MB or smaller.');if(idBytes+selfieBytes>3.5*1024*1024)throw new Error('The combined ID photo and selfie upload must be 3.5 MB or smaller to fit Vercel request limits.');
+      if(state.csrf)fd.append('csrf',state.csrf);
+      const result=await api('/auth/register',{method:'POST',body:fd});state.user=result.user;state.csrf=result.csrf||state.csrf;toast(result.message);location.href='/trips.html';return;
+    }
+    if(kind==='reserve'){
+      if(!state.user){authModal();return;}
+      if(state.user.verification_status!=='Verified'&&state.user.role!=='admin'){toast('Your ID verification must be approved before you can reserve.',true);return;}
+      const result=await post('/reservations',{listing_id:state.listing.id,start_date:fd.get('start_date'),end_date:fd.get('end_date'),guests:Number(fd.get('guests'))});location.href=`/checkout.html?reservation=${encodeURIComponent(result.reservation.id)}`;return;
+    }
+    if(kind==='payment'){
+      const body=Object.fromEntries(fd.entries());const result=await post(`/payments/${encodeURIComponent(form.dataset.reservation)}`,body);
+      if(body.payment_method==='COD') {toast(result.message);location.href=`/receipt.html?id=${encodeURIComponent(result.receipt_id)}`;}
+      else if(result.payment_status==='Paid'){toast('Payment completed.');location.href=`/checkout.html?reservation=${encodeURIComponent(form.dataset.reservation)}&payment_status=success`;}
+      else {toast(result.message||'Payment failed. You can retry.',true);}
+      return;
+    }
+    if(kind==='message'){
+      await post('/messages',{listing_id:form.dataset.listing,to_user_id:form.dataset.to,body:fd.get('body')});toast('Message sent.');location.reload();return;
+    }
+    if(kind==='host-listing'){
+      const photoBytes=fd.getAll('photos[]').reduce((sum,file)=>sum+(file?.size||0),0);if(photoBytes>3.5*1024*1024)throw new Error('Listing photos must total 3.5 MB or less per upload. Each file may be up to 3 MB.');
+      const amenities=fd.getAll('amenities');fd.delete('amenities');fd.set('amenities',JSON.stringify(amenities));
+      if(state.csrf)fd.append('csrf',state.csrf);
+      await api('/listings',{method:'POST',body:fd});toast('Listing published.');$('#modal-root').innerHTML='';await renderHost();return;
+    }
+    if(kind==='review'){
+      await post('/reviews',{reservation_id:form.dataset.reservation,rating:Number(fd.get('rating')),title:fd.get('title'),body:fd.get('body')});toast('Review submitted.');$('#modal-root').innerHTML='';return;
+    }
+    if(kind==='stack-check'){
+      const file=fd.get('probe_photo');if(!file||file.size<1||file.size>3*1024*1024)throw new Error('Choose one JPG/PNG image up to 3 MB.');
+      if(state.csrf)fd.append('csrf',state.csrf);
+      const box=$('#stack-check-result');box.textContent='Running database session, row-lock rollback, and private Storage checks…';
+      const result=await api('/admin/stack-check',{method:'POST',body:fd});
+      const check=await api('/admin/stack-check');
+      const persisted=check.session_row_exists&&check.session_marker===result.session_marker;
+      box.innerHTML=`<strong>${persisted?'Session persistence PASS':'Session persistence CHECK'}.</strong><br>DB session row: ${check.session_row_exists?'yes':'no'} · Session user: ${esc(check.session_user_id||'—')} · Marker matches: ${persisted?'yes':'no'}<br>Row lock: ${esc(result.row_lock)} on ${esc(result.listing_id)} · Transaction rolled back.<br>Private Storage object: ${esc(result.private_upload_path)}<br><a class="text-link" target="_blank" rel="noopener" href="${esc(result.private_signed_url)}">Open 5-minute signed test image</a>`;
+      return;
+    }
+    if(kind==='double-book'){
+      const body={listing_id:fd.get('listing_id'),start_date:fd.get('start_date'),end_date:fd.get('end_date')};const box=$('#double-book-result');box.textContent='Sending two overlapping requests…';
+      const results=await Promise.all([1,2].map(async n=>{try{const r=await post('/admin/double-book-test',body);return {n,ok:true,data:r};}catch(e){return {n,ok:false,message:e.message,status:e.status};}}));
+      const successes=results.filter(r=>r.ok).length;box.innerHTML=`<strong>${successes===1?'PASS':'CHECK RESULT'}:</strong> ${successes} request(s) succeeded; ${results.length-successes} request(s) were rejected. ${results.map(r=>`Request ${r.n}: ${r.ok?'created '+esc(r.data.reservation_id):'rejected — '+esc(r.message)}`).join(' · ')}`;return;
+    }
+  }
+  function openListingForm() {
+    api('/amenities').then(({items=[]})=>{
+      $('#modal-root').innerHTML=`<div class="modal-backdrop"><div class="modal-card"><div class="modal-top"><h2>Publish a place</h2><button class="modal-close" data-action="close-modal">×</button></div><form data-form="host-listing" enctype="multipart/form-data"><div class="form-grid"><div class="form-group full"><label class="form-label">Listing title</label><input class="form-control" name="title" required minlength="8" maxlength="150"></div><div class="form-group"><label class="form-label">Property type</label><select class="form-control" name="property_type">${types.map(t=>`<option>${esc(t)}</option>`).join('')}</select></div><div class="form-group"><label class="form-label">Monthly rent (₱)</label><input class="form-control" type="number" name="monthly_rent" min="500" step="100" required></div><div class="form-group"><label class="form-label">Street</label><input class="form-control" name="street" required></div><div class="form-group"><label class="form-label">Barangay</label><select class="form-control" name="barangay">${barangays.map(b=>`<option>${esc(b)}</option>`).join('')}</select></div><div class="form-group"><label class="form-label">Max guests</label><input class="form-control" type="number" name="max_guests" value="1" min="1" max="30"></div><div class="form-group"><label class="form-label">Bedrooms</label><input class="form-control" type="number" name="bedrooms" value="1" min="0" max="20"></div><div class="form-group full"><label class="form-label">Description</label><textarea class="form-control" name="description" rows="4" minlength="20" required></textarea></div><div class="form-group full"><label class="form-label">Listing photos (JPG/PNG, 3 MB max each; 3.5 MB combined)</label><input class="form-control" type="file" name="photos[]" accept="image/jpeg,image/png" multiple></div><div class="form-group full"><label class="form-label">Amenities</label><div class="amenity-grid">${items.slice(0,40).map(a=>`<label class="amenity-item"><input type="checkbox" name="amenities" value="${esc(a.id)}"> ${esc(a.name)}</label>`).join('')}</div></div></div><button class="btn btn-primary btn-block" style="margin-top:18px">Publish listing</button></form></div></div>`;
+    }).catch(e=>toast(e.message,true));
+  }
+  function openReviewForm(id) {
+    $('#modal-root').innerHTML=`<div class="modal-backdrop"><div class="modal-card"><div class="modal-top"><h2>Share your stay</h2><button class="modal-close" data-action="close-modal">×</button></div><form data-form="review" data-reservation="${esc(id)}"><label class="form-label">Rating</label><select class="form-control" name="rating"><option value="5">5 — Excellent</option><option value="4">4 — Very good</option><option value="3">3 — Good</option><option value="2">2 — Fair</option><option value="1">1 — Poor</option></select><label class="form-label">Title</label><input class="form-control" name="title" maxlength="100"><label class="form-label">Your review</label><textarea class="form-control" name="body" rows="4" required minlength="5" maxlength="1500"></textarea><button class="btn btn-primary btn-block" style="margin-top:14px">Submit review</button></form></div></div>`;
+  }
+  async function clickAction(el,event) {
+    const action=el.dataset.action,id=el.dataset.id;
+    if(action==='retry'){await init();return;}
+    if(action==='mobile-menu'){state.mobileNav=!state.mobileNav;renderHeader();return;}
+    if(action==='category'){navigateExplore({type:el.dataset.type==='all'?'all':el.dataset.type});return;}
+    if(action==='toggle-availability'){const box=el.nextElementSibling;box.classList.toggle('open');el.setAttribute('aria-expanded',box.classList.contains('open')?'true':'false');el.querySelector('span').textContent=box.classList.contains('open')?'−':'＋';return;}
+    if(action==='favorite'){
+      if(!state.user){authModal();return;}
+      try{const saved=el.classList.contains('saved')||el.textContent.includes('Saved');if(saved){await api(`/favorites/${encodeURIComponent(id)}`,{method:'DELETE'});toast('Removed from Saved.');}else{await post(`/favorites/${encodeURIComponent(id)}`,{});toast('Saved to your places.');}if(page==='saved')await renderSaved();else if(page==='listing') {state.listing.is_favorite=!saved;el.classList.toggle('saved',!saved);el.textContent=!saved?'♥ Saved':'♡ Save';} else {el.classList.toggle('saved',!saved);el.textContent=!saved?'♥':'♡';}}catch(e){toast(e.message,true);}return;
+    }
+    if(action==='auth-open'){authModal();return;}
+    if(action==='close-modal'){$('#modal-root').innerHTML='';return;}
+    if(action==='modal-backdrop'&&event.target===el){$('#modal-root').innerHTML='';return;}
+    if(action==='logout'){try{await post('/auth/logout',{});}catch{}state.user=null;location.href='/';return;}
+    if(action==='filter-open'){$('#filter-panel')?.classList.add('mobile-open');return;}
+    if(action==='filter-close'){$('#filter-panel')?.classList.remove('mobile-open');return;}
+    if(action==='page'){const f=readExploreFilters();navigateExplore({...f,page:el.dataset.page});return;}
+    if(action==='trip-tab'){state.tripTab=el.dataset.tab;await renderTrips();return;}
+    if(action==='admin-tab'){state.adminTab=el.dataset.tab;await renderAdmin();return;}
+    if(action==='verification-page'){state.verificationPage=Math.max(1,Number(el.dataset.page)||1);await renderAdmin();return;}
+    if(action==='scroll-reserve'){$('#reserve-form')?.scrollIntoView({behavior:'smooth',block:'center'});$('#reserve-form input[name=start_date]')?.focus();return;}
+    if(action==='share'){try{await navigator.clipboard.writeText(location.href);toast('Listing link copied.');}catch{toast('Copy this page URL to share it.');}return;}
+    if(action==='lightbox'){$('#modal-root').innerHTML=`<div class="lightbox" data-action="lightbox-close"><button class="btn btn-outline" data-action="close-modal">✕ Close</button><img src="${esc(el.dataset.src)}" alt="Listing photo"></div>`;return;}
+    if(action==='lightbox-close'&&event.target===el){$('#modal-root').innerHTML='';return;}
+    if(action==='print'){window.print();return;}
+    if(action==='new-listing'){if(!state.user){authModal();return;}openListingForm();return;}
+    if(action==='cancel-reservation'){if(!confirm('Cancel this reservation? If it was paid, the simulated payment will be marked Refunded.'))return;try{await post(`/reservations/${encodeURIComponent(id)}/cancel`,{});toast('Reservation cancelled.');await renderPage();}catch(e){toast(e.message,true);}return;}
+    if(action==='accept-reservation'){try{await post(`/reservations/${encodeURIComponent(id)}/accept`,{});toast('Reservation moved to Reserved.');await renderPage();}catch(e){toast(e.message,true);}return;}
+    if(action==='admin-override-reservation'){const select=$(`#admin-status-${CSS.escape(id)}`);if(!select)return;const nextStatus=select.value;if(!confirm(`Override this reservation to ${nextStatus}? The change will be recorded in the status log.`))return;try{await patch(`/admin/reservations/${encodeURIComponent(id)}`,{status:nextStatus});toast('Reservation status overridden and logged.');await renderAdmin();}catch(e){toast(e.message,true);}return;}
+    if(action==='cod-paid'){if(!confirm('Confirm you received the COD payment?'))return;try{await post(`/reservations/${encodeURIComponent(id)}/cod-paid`,{});toast('COD payment marked paid.');await renderPage();}catch(e){toast(e.message,true);}return;}
+    if(action==='verify-id'){const reason=$(`#reason-${CSS.escape(id)}`)?.value||'';try{await patch(`/admin/verifications/${encodeURIComponent(id)}`,{status:el.dataset.status,reason});toast(`ID ${el.dataset.status.toLowerCase()}.`);await renderAdmin();}catch(e){toast(e.message,true);}return;}
+    if(action==='archive-listing'){if(!confirm('Archive this listing?'))return;try{await api(`/listings/${encodeURIComponent(id)}`,{method:'DELETE'});toast('Listing archived.');await renderAdmin();}catch(e){toast(e.message,true);}return;}
+    if(action==='toggle-user'){try{await patch(`/admin/users/${encodeURIComponent(id)}`,{is_active:el.dataset.active!=='1'});toast('User account updated.');await renderAdmin();}catch(e){toast(e.message,true);}return;}
+    if(action==='review'){openReviewForm(id);return;}
+  }
+  async function handleChange(el) {
+    if(el.dataset.change==='sort'){const f=readExploreFilters();navigateExplore({...f,sort:el.value,page:1});return;}
+    if(el.dataset.change==='user-role'){try{await patch(`/admin/users/${encodeURIComponent(el.dataset.id)}`,{role:el.value});toast('User role updated.');}catch(e){toast(e.message,true);await renderAdmin();}return;}
+    if(el.id==='payment-method'){$('#online-fields')?.classList.toggle('hidden',el.value==='COD');$('#cod-fields')?.classList.toggle('hidden',el.value!=='COD');}
+  }
+  document.addEventListener('submit',async event=>{
+    const form=event.target.closest('form[data-form]');if(!form)return;event.preventDefault();const submit=$('button[type="submit"]',form)||$('button:not([type])',form);if(submit){submit.disabled=true;submit.dataset.oldText=submit.textContent;submit.textContent='Please wait…';}
+    try{await handleSubmit(form);}catch(e){toast(e.message||'Something went wrong.',true);}finally{if(submit&&submit.isConnected){submit.disabled=false;submit.textContent=submit.dataset.oldText||'Submit';}}
+  });
+  document.addEventListener('click',event=>{const el=event.target.closest('[data-action]');if(!el)return;clickAction(el,event).catch(e=>toast(e.message,true));});
+  document.addEventListener('change',event=>{const el=event.target.closest('[data-change],#payment-method');if(el)handleChange(el).catch(e=>toast(e.message,true));});
+
+  async function init() {
+    $('#app').innerHTML='<div class="page-loading"><span class="spinner"></span><p>Connecting securely to BOARDz…</p></div>';
+    try {
+      const boot=await api('/auth/csrf');state.csrf=boot.csrf||'';state.user=boot.user||null;
+      if(!state.csrf){const me=await api('/auth/me');state.csrf=me.csrf;state.user=me.user;}
+      await renderPage();
+    } catch(e) { loadingError(e.message); }
+  }
+  init();
+})();

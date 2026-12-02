@@ -1,0 +1,13 @@
+{
+  "name": "boardz-davao-rentals",
+  "version": "2.0.0",
+  "private": true,
+  "engines": {
+    "node": "22.x"
+  },
+  "scripts": {
+    "dev": "vercel dev",
+    "check:js": "node --check public/assets/js/app.js",
+    "check:php": "php -l api/index.php && php -l src/db.php && php -l src/session_handler.php && php -l src/security.php && php -l src/storage.php && php -l src/payments.php"
+  }
+}

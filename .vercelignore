@@ -1,0 +1,10 @@
+/docs
+/supabase
+/tests
+/legacy-js
+/legacy-style.css
+/vendor
+/node_modules
+/.git
+/.env
+/.env.*
