@@ -1,9 +1,0 @@
-.env
-.env.*
-!.env.example
-node_modules/
-vendor/
-.vercel/
-.DS_Store
-*.log
-.phpunit.cache/
