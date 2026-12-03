@@ -1,6 +1,14 @@
 <?php
 declare(strict_types=1);
 
+// Never let PHP diagnostics corrupt API JSON or expose server paths to visitors.
+// All diagnostics remain available in the Vercel function logs.
+ini_set('display_errors', '0');
+ini_set('display_startup_errors', '0');
+ini_set('html_errors', '0');
+ini_set('log_errors', '1');
+error_reporting(E_ALL);
+
 require_once __DIR__ . '/../src/db.php';
 require_once __DIR__ . '/../src/session_handler.php';
 require_once __DIR__ . '/../src/security.php';

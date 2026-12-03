@@ -22,7 +22,7 @@ function supabase_storage_request(string $method, string $path, ?string $body = 
     $response = curl_exec($ch);
     $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
     $error = curl_error($ch);
-    curl_close($ch);
+    unset($ch); // PHP 8.0+ releases CurlHandle objects automatically; the legacy close call is deprecated in PHP 8.5.
     if ($response === false) throw new RuntimeException('Storage request failed: ' . ($error ?: 'unknown cURL error'));
     $decoded = json_decode((string)$response, true);
     if ($status < 200 || $status >= 300) {
@@ -107,7 +107,8 @@ function upload_image_batch(array $specs, string $bucket): array
             $objects[$index] = $prepared[$index]['object'];
         }
         curl_multi_remove_handle($multi, $ch);
-        curl_close($ch);
+        $handles[$index] = null;
+        unset($ch); // PHP 8.0+ releases CurlHandle objects automatically; the legacy close call is deprecated in PHP 8.5.
     }
     curl_multi_close($multi);
 
@@ -193,7 +194,8 @@ function signed_storage_urls(array $specs, int $ttl = 300): array
             $urls[$index] = str_starts_with($signed, 'http') ? $signed : $base . '/storage/v1' . $signed;
         }
         curl_multi_remove_handle($multi, $ch);
-        curl_close($ch);
+        $handles[$index] = null;
+        unset($ch); // PHP 8.0+ releases CurlHandle objects automatically; the legacy close call is deprecated in PHP 8.5.
     }
     curl_multi_close($multi);
     ksort($urls);
