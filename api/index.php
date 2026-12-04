@@ -743,7 +743,19 @@ try {
             $thread['is_admin_view']=$user['role']==='admin';
             json_response(['thread'=>$thread,'items'=>$msg->fetchAll()]);
         }
-        $list=$pdo->prepare("SELECT t.id AS thread_id,t.thread_type,t.listing_id,t.subject,t.last_message_at,
+        // Build a fixed role-specific WHERE clause. Do not bind PHP booleans to
+        // PostgreSQL boolean comparisons: PDO native prepares can serialize false
+        // as an empty string, which PostgreSQL rejects as boolean input and turns
+        // the renter/host inbox request into HTTP 500.
+        $isAdmin = $user['role'] === 'admin';
+        if ($isAdmin) {
+            $threadFilter = "t.thread_type='support' AND (t.participant_one_id=:participant_one OR t.participant_two_id=:participant_two)";
+            $listParams = ['me_unread'=>$user['id'], 'participant_one'=>$user['id'], 'participant_two'=>$user['id']];
+        } else {
+            $threadFilter = '(t.participant_one_id=:participant_one OR t.participant_two_id=:participant_two)';
+            $listParams = ['me_unread'=>$user['id'], 'participant_one'=>$user['id'], 'participant_two'=>$user['id']];
+        }
+        $listSql = "SELECT t.id AS thread_id,t.thread_type,t.listing_id,t.subject,t.last_message_at,
             t.participant_one_id,t.participant_two_id,p1.full_name AS participant_one_name,p2.full_name AS participant_two_name,
             COALESCE(l.title,CASE WHEN t.thread_type='support' THEN 'BOARDz Support' ELSE 'Listing conversation' END) AS listing_title,
             latest.body,latest.created_at AS message_created_at,
@@ -751,10 +763,10 @@ try {
             FROM message_threads t INNER JOIN users p1 ON p1.id=t.participant_one_id INNER JOIN users p2 ON p2.id=t.participant_two_id
             LEFT JOIN listings l ON l.id=t.listing_id
             LEFT JOIN LATERAL (SELECT body,created_at FROM messages WHERE thread_id=t.id ORDER BY created_at DESC LIMIT 1) latest ON TRUE
-            WHERE ((:admin_view=TRUE AND t.thread_type='support' AND (t.participant_one_id=:admin_one OR t.participant_two_id=:admin_two)) OR (:member_view=TRUE AND (t.participant_one_id=:me_one OR t.participant_two_id=:me_two)))
-            ORDER BY COALESCE(latest.created_at,t.last_message_at) DESC LIMIT 200");
-        $isAdmin = $user['role']==='admin';
-        $list->execute(['me_unread'=>$user['id'],'admin_view'=>$isAdmin,'admin_one'=>$user['id'],'admin_two'=>$user['id'],'member_view'=>!$isAdmin,'me_one'=>$user['id'],'me_two'=>$user['id']]);
+            WHERE " . $threadFilter . "
+            ORDER BY COALESCE(latest.created_at,t.last_message_at) DESC LIMIT 200";
+        $list=$pdo->prepare($listSql);
+        $list->execute($listParams);
         json_response(['items'=>$list->fetchAll(),'is_admin'=>$user['role']==='admin']);
     }
 
