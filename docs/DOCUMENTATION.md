@@ -25,7 +25,7 @@ The legacy prototype used a single HTML page, `style.css`, 13 vanilla JavaScript
 - Four reservation states only: **Confirmed**, **Reserved**, **On Hold**, **Cancelled**.
 - Twenty-four-hour On Hold countdown, Vercel Cron cleanup, and lazy expiry when listing/reservation data is read.
 - Simulated GCash/Maya/PayPal sandbox payment, COD, payment references, and printable receipts.
-- My Trips, Saved, Messages, host dashboard, admin dashboard, reservation status audit log, and optional service-request table/API.
+- My Trips, Saved, listing-based renter–host messages before or after reservation, an admin support inbox, host dashboard, admin dashboard, database-triggered reservation status audit, and optional service-request table/API.
 
 ## 2. Roles and authorization
 
@@ -36,7 +36,7 @@ The legacy prototype used a single HTML page, `style.css`, 13 vanilla JavaScript
 | Host (ID Verified) | Yes | Only as permitted by own account | Yes | Yes | No |
 | Admin | Yes | Override | Yes | All listings/reservations | Yes |
 
-The PHP API calls `require_user()`, `require_role()`, and `require_verified()` as applicable. Host endpoints compare the session user to `listings.host_id` or `reservations.host_id`. Renter endpoints compare the session user to `reservations.renter_id`. Admin-only endpoints call `require_role($pdo, ['admin'])`. These checks are server-side; hiding a button is not treated as authorization.
+The PHP API calls `require_user()`, `require_role()`, and `require_verified()` as applicable. ID-verified renters can initiate a listing conversation with its host before making a reservation; hosts can reply and may initiate a listing thread with a renter who has a reservation for that listing. The admin inbox is limited to support threads in which the administrator is a participant. Host endpoints compare the session user to `listings.host_id` or `reservations.host_id`. Renter endpoints compare the session user to `reservations.renter_id`. Admin-only endpoints call `require_role($pdo, ['admin'])`. These checks are server-side; hiding a button is not treated as authorization.
 
 Unverified users can explore, but PHP rejects booking, listing publication, and messages until the user's `verification_status` is `Verified`. Admin accounts bypass end-user ID verification.
 
@@ -60,7 +60,7 @@ flowchart LR
 
 ## 4. Database design and data dictionary
 
-The source schema is [`../supabase/schema.sql`](../supabase/schema.sql); the relationship picture is [`ERD.md`](ERD.md).
+The source schema is [`../supabase/schema.sql`](../supabase/schema.sql); the relationship picture is [`ERD.md`](ERD.md). For existing projects, use the staged migration and reset process in [`UPGRADE_MESSAGING_RESET_PHOTOS.md`](UPGRADE_MESSAGING_RESET_PHOTOS.md).
 
 | Table | Purpose | Important fields / constraints |
 |---|---|---|
@@ -76,7 +76,8 @@ The source schema is [`../supabase/schema.sql`](../supabase/schema.sql); the rel
 | `receipts` | Printable receipt records | Text `RCP...` PK, unique reservation, payment FK, unique receipt/reference, PAID/PENDING/REFUNDED |
 | `reviews` | Post-stay renter feedback | Text `REV...` PK, unique reservation, listing/renter FKs, 1–5 rating |
 | `favorites` | Renter saved places | Composite `(user_id, listing_id)` PK |
-| `messages` | Listing-related messages | Text `MSG...` PK, listing/sender/recipient FKs, length-limited body, read flag |
+| `message_threads` | Listing and admin support conversations | Text `CNV...` PK, type, optional listing, two participant FKs, subject and timestamps |
+| `messages` | Individual messages in a thread | Text `MSG...` PK, thread FK, optional listing FK, sender/recipient FKs, length-limited body and read flag |
 | `service_requests` | Cleaning/maintenance/extra bed requests | Text `SRQ...` PK, reservation/requester FKs, New/In Progress/Done state |
 | `sequences` | Atomic alphanumeric ID sequences | Sequence key and incrementing last value, updated in DB transaction |
 | `login_attempts` | Brute-force login lockout | Email PK, failed attempt count up to 5, lock expiry |
@@ -86,17 +87,7 @@ Every application table is enabled and forced for RLS in `rls.sql`; no policies 
 
 ### Seed data
 
-`seed.sql` is re-runnable and uses `generate_series`. It inserts at least 100 rows in every application table and 220 records in both `reservations` and `payments` (plus corresponding receipts/status logs). It includes Davao barangays/streets, Philippine-style sample names, local mobile numbers, peso rents, varied reservation/payment states, and three demo users with PHP password hashes.
-
-The demo accounts are:
-
-| Role | Email | Password |
-|---|---|---|
-| Admin | `admin@boardz.ph` | `BoardzDemo!2026` |
-| Host | `host@boardz.ph` | `BoardzDemo!2026` |
-| Renter | `renter@boardz.ph` | `BoardzDemo!2026` |
-
-The seed listing ID `LST20261202001` is the known first listing for the SQL examples. Seed listing photos use fixed public image URLs for demo presentation; newly uploaded listing photos use the public Supabase bucket. Seed verification paths are placeholders so the verification admin queue can be exercised, but uploaded user verification files are stored in the private bucket and opened only using signed URLs.
+`seed.sql` inserts 20 canonical amenities, one pre-created active administrator (`admin@boardz.ph`), two synthetic demo host accounts, two synthetic demo renter accounts, and four sample Davao City listings owned by the two demo hosts. The sample listings have 12 remote illustrative stock-photo URLs. Demo users are pre-marked ID-verified only to allow classroom role demonstrations; they are not real people, do not have actual ID documents, and their emails are not monitored inboxes. Stock images are not confirmed rental properties. Fresh installation uses the four SQL files in order. The initial administrator and demo login credentials are in `docs/INITIAL_ADMIN_ACCOUNT.md`. New registrations submit the ID photo and selfie directly; email ownership is not independently verified, and Admin must review the ID. On an existing database, the reviewed reset script preserves the oldest active administrator and removes other demo/user-generated records. See `docs/UPGRADE_MESSAGING_RESET_PHOTOS.md` before performing the destructive reset.
 
 ## 5. Reservation lifecycle and availability
 
@@ -109,7 +100,7 @@ Reserved ───────────────────────�
 Confirmed ──────────────────────────────────────── renter / host / admin cancels ─────────────────────────> Cancelled
 ```
 
-A new reservation uses a PDO transaction, locks its listing with `SELECT ... FOR UPDATE`, checks the requested date range against active reservations, inserts an On Hold record with a 24-hour expiry, writes `reservation_status_log`, and commits. The PostgreSQL `btree_gist` exclusion constraint `reservations_no_active_overlap` independently rejects overlapping active reservations. Pay/accept/cancel/COD-confirm/admin-override operations call `lock_reservation()` to lock rows in the same **listing → reservation** order as booking creation, then update the related payment/receipt records as required. Errors roll back. Admins can override any of the four reservation statuses; every override is logged and active-date overlaps are still rejected by PostgreSQL. A manual status override does not simulate a gateway payment.
+A new reservation uses a PDO transaction, locks its listing with `SELECT ... FOR UPDATE`, checks the requested date range against active reservations, inserts an On Hold record with a 24-hour expiry, and commits. The PostgreSQL `boardz_log_reservation_status()` trigger automatically records the initial state and later status changes in `reservation_status_log`. The PostgreSQL `btree_gist` exclusion constraint `reservations_no_active_overlap` independently rejects overlapping active reservations. Pay/accept/cancel/COD-confirm/admin-override operations call `lock_reservation()` to lock rows in the same **listing → reservation** order as booking creation, then update the related payment/receipt records as required. Errors roll back. Admins can override any of the four reservation statuses; every override is logged and active-date overlaps are still rejected by PostgreSQL. A manual status override does not simulate a gateway payment.
 
 The `listing_availability` view checks active reservations against `CURRENT_DATE`. It exposes `is_booked_now`, the latest current `available_again` date, and upcoming active ranges. The API calls lazy expiry before Explore, listing detail, Saved, My Trips, Host, and Admin reservation/listing dashboard reads. The Cron endpoint also expires holds and deletes old session rows.
 
@@ -122,12 +113,15 @@ All write requests require `X-CSRF-Token`, obtained through `/api/auth/csrf`. Au
 | GET | `/api/health` | Check PDO connection, schema readiness, PHP version, required extensions |
 | GET | `/api/auth/csrf` | Start server-side session and issue CSRF token |
 | GET | `/api/auth/me` | Current user and CSRF token |
-| POST | `/api/auth/register` | Register renter/host and submit two ID images |
+| POST | `/api/auth/register` | Validate details, hash password, upload ID/selfie, and create a pending renter/host account |
 | POST | `/api/auth/login` | Password verification and 5-failure / 15-minute lockout |
 | POST | `/api/auth/logout` | Destroy database-backed session |
 | GET | `/api/listings` | Search, filters, sort, pagination, availability and host/review data |
 | GET | `/api/listings/{id}` | Published listing detail, photos, amenities, availability and reviews |
-| POST | `/api/listings` | Verified host/admin creates listing and optional photos |
+| POST | `/api/listings` | Verified host/admin creates a Draft listing |
+| POST | `/api/listings/{id}/photos` | Upload one photo per request; up to ten total JPG/PNG photos, 3 MB each |
+| POST | `/api/listings/{id}/publish` | Publish a listing after at least one photo is uploaded |
+| DELETE | `/api/listings/{id}/photos/{photoId}` | Remove an owned photo; published listings must retain one photo |
 | PATCH | `/api/listings/{id}` | Verified owner/admin edits listing |
 | DELETE | `/api/listings/{id}` | Verified owner/admin archives listing |
 | GET | `/api/amenities` | Amenity filter/form options |
@@ -141,8 +135,10 @@ All write requests require `X-CSRF-Token`, obtained through `/api/auth/csrf`. Au
 | POST | `/api/payments/{reservationId}` | Simulated GCash/Maya/PayPal or COD checkout |
 | POST | `/api/reservations/{id}/cod-paid` | Host/admin confirms a pending COD payment |
 | GET | `/api/receipts/{id}` | Authorized receipt details |
-| GET/POST | `/api/messages` | Inbox/thread read and verified participant send |
-| POST | `/api/messages/read` | Mark a conversation read (CSRF-protected write) |
+| GET | `/api/messages` | List the logged-in participant's inbox or fetch one thread |
+| POST | `/api/messages/threads` | Create/reuse a listing thread (verified renter can initiate pre-booking) or admin support thread |
+| POST | `/api/messages` | Send a message in a thread |
+| POST | `/api/messages/read` | Mark a thread read (CSRF-protected write) |
 | PATCH/DELETE | `/api/messages/{id}` | Edit/delete permitted message |
 | PATCH/DELETE | `/api/reviews/{id}` | Edit/delete permitted review |
 | POST | `/api/reviews` | Renter review after Confirmed stay ends |
@@ -179,7 +175,7 @@ All write requests require `X-CSRF-Token`, obtained through `/api/auth/csrf`. Au
 1. Create a Supabase project in a region suitable for the Philippines.
 2. Open SQL Editor and run `supabase/schema.sql`.
 3. Run `supabase/rls.sql`.
-4. Run `supabase/seed.sql`; verify the count summary at the end. `users`, `listings`, `id_verifications`, `listing_photos`, `amenities`, `listing_amenities`, `favorites`, `messages`, `reviews`, `service_requests`, `sequences`, `login_attempts`, and `php_sessions` have at least 100 rows; `reservations`, `reservation_status_log`, `payments`, and `receipts` have at least 200 rows.
+4. Run `supabase/seed.sql`; it inserts 20 canonical amenities, one initial admin, two synthetic demo hosts, two synthetic demo renters, and four sample Davao listings owned by the demo hosts. The 12 sample gallery images are remote stock-photo URLs for layout demonstration, not actual user-uploaded property photos. See `docs/INITIAL_ADMIN_ACCOUNT.md` for all demo credentials and change the initial administrator password before public launch.
 5. Run `supabase/storage_setup.sql` to create `id-verifications` (private) and `listing-photos` (public), each with a 3 MB per-file limit and JPG/PNG MIME allowlist. The PHP app additionally limits combined upload requests to 3.5 MB.
 6. In Project Settings → Database → Connection string, choose **Session pooler**. Copy the pooler hostname and project-specific username. Set port `5432`, database `postgres`, user `postgres.<project-ref>`, and SSL required. Do not copy the direct host.
 7. Copy the project URL and the service-role key for server environment variables only.
@@ -188,10 +184,10 @@ All write requests require `X-CSRF-Token`, obtained through `/api/auth/csrf`. Au
 
 1. Create a private or course-approved GitHub repository and push this project. Confirm `.env` is not tracked.
 2. In Vercel, choose **Add New → Project**, import the GitHub repository, and keep the project root at the repository root. Framework preset can remain **Other**; `vercel.json` routes static files and the PHP function.
-3. Under Project Settings → Environment Variables, set `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `APP_SECRET`, and `CRON_SECRET` for Production and Preview as needed.
+3. Under Project Settings → Environment Variables, set `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `APP_SECRET`, `CRON_SECRET` for Production and Preview as needed. 
 4. Deploy. Vercel serves the site over HTTPS and the HSTS response header is configured by `vercel.json`.
-5. Open `https://<deployment-domain>/api/health`. Expected result: JSON containing `"ok": true`, `"database": "connected"`, and `"schema_ready": true`; `pdo_pgsql` and `curl` should be true in the deployed runtime.
-6. Log in as the seeded admin and run the Stack Check instructions below. This verifies actual DB transaction/lock, session persistence, and Storage upload.
+5. Open `https://<deployment-domain>/api/health`. Expected result: JSON containing `"ok": true`, `"database": "connected"`, and `"schema_ready": true`; `pdo_pgsql`, `curl`, and `curl_multi` should be true in the deployed runtime. `storage_configured` only confirms the required cURL functions and environment variables exist; a real Storage upload must still be tested using Admin → Stack Check.
+6. Sign in with the pre-created administrator account (`admin@boardz.ph`) using the credentials in `docs/INITIAL_ADMIN_ACCOUNT.md`. The account is inserted by `seed.sql`, already has the `admin` role and `Verified` status, and does not require registration or manual promotion. For classroom testing, the seeded demo host and renter accounts in that file can be used to view the four sample host-owned listings. They are synthetic test fixtures, not real members. The stock photos are illustrative only. Then run Admin → Stack Check. This verifies DB transaction/lock, session persistence, and a private Storage upload.
 7. Test renter/host/admin flows and the responsive widths. Check the function logs for errors if a route fails.
 8. `vercel.json` declares a daily Cron at `/api/cron/cleanup` (00:00 UTC) so it is compatible with Vercel Hobby. Set `CRON_SECRET` in Vercel. Vercel Cron invokes the endpoint with HTTP GET and sends `Authorization: Bearer <CRON_SECRET>`; the endpoint also accepts `X-Cron-Secret` for a controlled manual GET test. Hobby schedules have up to ±59 minutes of timing tolerance, while Pro/Enterprise support per-minute precision. The actual 24-hour hold deadline is enforced lazily by listing, availability, and trip API reads; Cron periodically cleans idle expired holds, old sessions, and stale login-attempt rows. For hourly housekeeping, use `0 * * * *` on a plan supporting that frequency. Confirm the Cron event appears in Vercel Logs and its JSON response reports expired holds and deleted sessions.
 
@@ -199,7 +195,7 @@ All write requests require `X-CSRF-Token`, obtained through `/api/auth/csrf`. Au
 
 After deployment and after signing in as admin:
 
-1. **Database pooler health:** open `/api/health`. Expect `ok=true`, `database=connected`, `schema_ready=true`; check `pdo_pgsql=true` and `curl=true`.
+1. **Database pooler health:** open `/api/health`. Expect `ok=true`, `database=connected`, `schema_ready=true`; check `pdo_pgsql=true`, `curl=true`, and `curl_multi=true`. `storage_configured=true` is a configuration check only; verify real Storage access with Stack Check.
 2. **Session in `php_sessions`:** open DevTools Network, call `GET /api/auth/csrf`, then use the admin session. From Admin → Stack Check, upload a small JPG/PNG test image. The endpoint stores a random marker in `$_SESSION` and closes. Call `GET /api/admin/stack-check` again. Expect `session_row_exists=true`, `session_marker` equal to the marker returned by the POST, and a `session_user_id` matching the admin. You can also query `SELECT id,user_id,expires_at FROM php_sessions WHERE user_id='USR20261202001' ORDER BY updated_at DESC;` in the Supabase SQL Editor.
 3. **Transaction / row lock:** the same POST Stack Check opens a PDO transaction, runs `SELECT id FROM listings ORDER BY id LIMIT 1 FOR UPDATE`, and rolls back. It reports `row_lock=acquired_and_rolled_back`. For a visible two-session lock wait and exclusion violation, use Admin → **Double-book test** or the separate two-session instructions in `transactions_demo.sql`.
 4. **Supabase Storage upload:** the Stack Check form uploads a JPG/PNG through PHP cURL to the private `id-verifications` bucket. Expect `private_upload_path` and a short-lived `private_signed_url`. Verify the object in Supabase Storage → `id-verifications/stack-probes/`. The URL should stop working after its 5-minute expiry.
@@ -209,13 +205,14 @@ After deployment and after signing in as admin:
 
 | ID | Test | Expected result |
 |---|---|---|
+| T00 | Register with a new email, password, ID photo and selfie | HTTP 201 JSON; user and ID-verification rows are created; no email service is called |
 | T01 | Open `/api/health` | DB connected, schema ready, PHP extension flags true |
-| T02 | Log in with seeded admin/host/renter | Session cookie is HttpOnly, Secure, SameSite=Lax; user returned without password hash |
+| T02 | Log in with the preserved/configured admin and separately registered verified renter/host accounts | Session cookie is HttpOnly, Secure, SameSite=Lax; user returned without password hash |
 | T03 | Fail login five times | Fifth failed attempt locks email for 15 minutes; valid login rejected during lock |
 | T04 | Register without ID image/selfie | Request rejected; user is not created |
 | T05 | Upload SVG, GIF, oversized JPG, or fake MIME | Rejected; only genuine JPG/PNG up to 3 MB accepted |
 | T06 | Register with duplicate email or ID number | Unique constraint rejects duplicate |
-| T07 | Explore as Guest | Published listings are visible; booking/messages/listing controls are blocked by PHP |
+| T07 | Explore as Guest | Published listings are visible; booking and member-message controls are blocked by PHP |
 | T08 | Reserve while ID status is Pending Verification | API returns 403 with `ID_VERIFICATION_REQUIRED` |
 | T09 | Reserve available dates as Verified renter | New On Hold reservation, 24-hour `expires_at`, and status log are created |
 | T09a | Renter opens checkout while reservation is On Hold | No payment controls; renter must wait for host acceptance |
@@ -234,9 +231,18 @@ After deployment and after signing in as admin:
 | T21 | Host accesses another host's listing/reservation | PHP returns 403 |
 | T22 | Submit a write request with missing/invalid CSRF | API returns 419 |
 | T23 | Open Admin → Double-book test | Two simultaneous requests: exactly one succeeds and the other conflicts |
-| T24 | Roll back the sample transaction in `transactions_demo.sql` | Test reservation count after rollback is zero |
-| T25 | View receipt page and print | Printable page shows receipt number, reservation, listing/host/renter, dates, ₱ amount, method/reference, and status |
+| T24 | Roll back the sample transaction in `transactions_demo.sql` | Test reservation is removed by rollback |
+| T25 | View receipt page and print | Printable receipt shows receipt number, reservation, listing/host/renter, dates, ₱ amount, method/reference, and status |
 | T26 | Resize to 360 / 768 / 1280 px | Mobile nav/filter sheet/bottom reserve bar; tablet reflow; desktop sidebar/booking card |
+| T27 | Verified renter opens a published listing and clicks Contact host before reserving | A listing thread is created/reused and appears in renter and host inboxes |
+| T28 | Unverified renter attempts to start a listing conversation | PHP rejects it; no thread is created |
+| T29 | Verified renter contacts BOARDz support | Support thread is created with the active admin; Admin → Messages displays it |
+| T30 | Admin opens a private listing thread without being a participant | PHP denies access; admin sees only support threads where they participate |
+| T31 | Change reservation status using a valid host/admin workflow | PostgreSQL trigger automatically inserts one reservation_status_log row with old/new status |
+| T32 | Upload 1, 2, 3, 5, and 10 photos for test listings | Detail gallery adapts to the actual photo count and lightbox can navigate all photos |
+| T33 | Attempt an 11th listing photo | Frontend/API/database guard rejects the upload |
+| T34 | Remove current cover photo while other photos remain | The next image becomes the cover |
+| T35 | Run reset script after backup and reviewing admin candidate | Exactly one active admin remains; no listings, reservations, messages, or demo transaction records; 20 amenities remain |
 
 ## 10. Screenshot checklist for final submission
 
@@ -301,9 +307,12 @@ Use Chat space threads for `Announcements`, `Backend/API`, `Frontend/UI`, `Datab
 | CSRF / secure cookies / lockout | `src/security.php`, `src/session_handler.php`, login API |
 | Reservation status transitions and audit | `api/index.php`, `src/security.php`, `reservation_status_log` schema |
 | SELECT FOR UPDATE / exclusion / rollback | reservation endpoints, schema exclusion constraint, `docs/transactions_demo.sql`, Admin test |
-| Password hashing | registration/login endpoints, `seed.sql` hashes |
+| Password hashing and direct registration | `password_hash()` stores the password; the PHP registration endpoint creates the user and ID-verification rows after upload; login uses `password_verify()`; demo seed accounts are synthetic fixtures |
 | Alphanumeric IDs / sequences | `new_id()` in `src/security.php`, `sequences` schema |
-| 100+ seed rows per table / 200+ reservations/payments | `supabase/seed.sql` |
+| Clean amenity catalogue plus classroom demo identities/listings | `supabase/seed.sql`, `docs/INITIAL_ADMIN_ACCOUNT.md` |
+| Reset preflight and existing-data reset preserving one active admin | `supabase/reset_precheck_keep_admin.sql`, `supabase/reset_demo_data_keep_admin.sql` |
+| Threaded messaging, reservation/status/message-activity/photo triggers, admin safeguard | `supabase/upgrade_messaging_photos_triggers.sql`, `supabase/schema.sql`, `api/index.php` |
+| Ten listing photos and adaptive gallery | `/api/listings/{id}/photos`, `public/assets/js/app.js`, `public/assets/css/elegant.css` |
 | Availability bar / hidden date details | `listing_availability` view, listing API, `public/assets/js/app.js` |
 | Explore rename | public nav/footer/route labels, README/docs |
 | ID verification | auth page, Storage functions, Admin Verifications API |
@@ -315,7 +324,17 @@ Use Chat space threads for `Announcements`, `Backend/API`, `Frontend/UI`, `Datab
 ## 13. Known limitations to resolve before real-world use
 
 - The online payment providers are simulations only; no real money is charged. Replace `SimulatedPaymentGateway` with an approved gateway implementation only after the course scope permits it.
-- Seed ID/photo paths are placeholders; only new sign-ups upload real private images. Do not treat demo identities as real verification evidence.
-- The first milestone and end-to-end integration must be run using a real Supabase project and a deployed runtime. This build workspace lacked `pdo_pgsql` and `curl`, and did not have external credentials.
+- `seed.sql` intentionally includes four synthetic classroom demo accounts and four sample host-owned listings in addition to the pre-created admin and 20 amenities. They are not genuine users or verified rental properties. New users register directly with an ID photo/selfie upload and must pass Admin ID review; email ownership is not independently verified.
+- The first milestone and end-to-end integration must be run using a real Supabase project and a deployed runtime. This build workspace lacked `pdo_pgsql` and cURL, and did not have external credentials.
 - `vercel-php` is archived and community-maintained. If its build or extensions fail on Vercel, use the fallback plan in README rather than weakening DB or Storage security.
 - This is a course demonstration implementation, not yet a production rental marketplace. Before public launch, add operational monitoring, support workflows, gateway/legal review, rate limiting, content moderation, backup policy, privacy notice, and a formal security review.
+
+
+## Project update: messaging, triggers, data reset, photo galleries, and visual refresh
+
+The later implementation package adds thread-based listing and support conversations, pre-reservation renter-to-host contact after ID verification, an admin-only support inbox, protection for the last active administrator, automatic PostgreSQL reservation audit, message activity, updated-timestamp, and photo-limit triggers, a clean amenity-only seed, a destructive reset script that preserves one active administrator, and an adaptive gallery supporting up to ten JPG/PNG images per listing. The clean editorial UI refresh is in `public/assets/css/elegant.css`. The full upgrade/reset procedure and post-deployment tests are in `UPGRADE_MESSAGING_RESET_PHOTOS.md`. These changes have been syntax-checked locally; they still require execution and end-to-end verification in the connected Supabase/Vercel project.
+
+
+## Registration without email OTP
+
+The current BOARDz build does not send email verification codes. `POST /api/auth/register` validates registration data, hashes the password with `password_hash()`, validates/uploads the ID photo and selfie into private Supabase Storage, inserts the user and ID-verification rows in a transaction, and starts the session. New registrations remain `Pending Verification` until Admin approval. This means the email address itself is not independently verified. The payment sandbox still uses its separate demo OTP `123456`; that code is not sent by email.

@@ -28,7 +28,7 @@ if ! grep -q '"schema_ready":true' <<<"$health"; then
   echo "$health" >&2
   exit 1
 fi
-if ! grep -q '"pdo_pgsql":true' <<<"$health" || ! grep -q '"curl":true' <<<"$health"; then
+if ! grep -q '"pdo_pgsql":true' <<<"$health" || ! grep -q '"curl":true' <<<"$health" || ! grep -q '"curl_multi":true' <<<"$health"; then
   echo "FAIL deployed runtime is missing a required PHP extension" >&2
   echo "$health" >&2
   exit 1

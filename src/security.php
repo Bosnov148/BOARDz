@@ -104,7 +104,7 @@ function new_id(PDO $pdo, string $kind): string
     $prefixes = [
         'user' => 'USR', 'listing' => 'LST', 'reservation' => 'RSV', 'payment' => 'PAY',
         'receipt' => 'RCP', 'review' => 'REV', 'message' => 'MSG', 'verification' => 'IDV',
-        'service_request' => 'SRQ', 'status_log' => 'RSL',
+        'service_request' => 'SRQ', 'status_log' => 'RSL', 'conversation' => 'CNV', 'photo' => 'LPH',
     ];
     if (!isset($prefixes[$kind])) throw new InvalidArgumentException('Unknown ID type.');
     $prefix = $prefixes[$kind];
@@ -134,15 +134,8 @@ function validate_date(string $date): bool
 function validate_phone(string $phone): bool { return (bool)preg_match('/^09\d{9}$/', $phone); }
 function e(string $value): string { return htmlspecialchars($value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); }
 
-function log_reservation_status(PDO $pdo, string $reservationId, ?string $old, string $new, ?string $userId, string $reason): void
+function set_reservation_audit_context(PDO $pdo, ?string $actorId, string $reason): void
 {
-    $stmt = $pdo->prepare('INSERT INTO reservation_status_log (id, reservation_id, old_status, new_status, changed_by, reason) VALUES (:id, :reservation, :old, :new, :by, :reason)');
-    $stmt->execute([
-        'id' => new_id($pdo, 'status_log'),
-        'reservation' => $reservationId,
-        'old' => $old,
-        'new' => $new,
-        'by' => $userId,
-        'reason' => $reason,
-    ]);
+    $stmt = $pdo->prepare("SELECT set_config('boardz.actor_id', :actor, true), set_config('boardz.status_reason', :reason, true)");
+    $stmt->execute(['actor' => $actorId ?? '', 'reason' => $reason]);
 }

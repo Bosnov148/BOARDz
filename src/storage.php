@@ -97,12 +97,15 @@ function upload_image_batch(array $specs, string $bucket): array
 
     $objects = [];
     $failure = null;
+    $failureDetails = [];
     foreach ($handles as $index => $ch) {
         $response = curl_multi_getcontent($ch);
         $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
         $error = curl_error($ch);
         if ($multiStatus !== CURLM_OK || $response === false || $status < 200 || $status >= 300) {
             $failure ??= 'Supabase Storage upload failed (HTTP ' . $status . '). ' . ($error !== '' ? $error : 'Check the Vercel function logs.');
+            $bodyHint = is_string($response) ? trim(preg_replace('/\s+/', ' ', strip_tags($response)) ?? '') : '';
+            if ($bodyHint !== '') $failureDetails[] = 'HTTP ' . $status . ' response: ' . substr($bodyHint, 0, 350);
         } else {
             $objects[$index] = $prepared[$index]['object'];
         }
@@ -114,7 +117,7 @@ function upload_image_batch(array $specs, string $bucket): array
 
     if ($failure !== null) {
         foreach ($objects as $object) delete_storage_object($bucket, $object);
-        error_log('BOARDz Storage batch upload failed: ' . $failure);
+        error_log('BOARDz Storage batch upload failed: ' . $failure . ($failureDetails ? ' | ' . implode(' | ', $failureDetails) : ''));
         throw new RuntimeException('Supabase Storage rejected one or more uploaded images.');
     }
     ksort($objects);
