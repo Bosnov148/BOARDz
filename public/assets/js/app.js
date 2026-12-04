@@ -7,7 +7,7 @@
   const state = {
     csrf: '', user: null, listing: null, listings: [], total: 0, page: 1,
     tripTab: 'upcoming', adminTab: 'overview', verificationPage: 1, mobileNav: false,
-    inbox: [], conversation: null, messagePoll: null, messageCount: 0, gallery: [], galleryIndex: 0, timer: null, selectedType: params.get('type') || 'all',
+    inbox: [], conversation: null, messagePoll: null, messageCount: 0, gallery: [], galleryIndex: 0, timer: null, selectedType: params.get('type') || 'all', compareListings: [],
   };
   const types = ['Bedspace','Room','Studio','Apartment','House','Condo','Boarding House','Dormitory'];
   const barangays = ['Poblacion','Obrero','Matina','Talomo','Buhangin','Lanang','Agdao','Sasa','Toril','Calinan','Mintal','Bago Gallera','Catalunan Grande','Maa','Bangkal','Bajada','Ecoland','Bucana','Tugbok','Cabantian','Panacan'];
@@ -89,7 +89,7 @@
       <div class="card-body"><div class="card-meta"><span>${esc(item.property_type)} · ${esc(item.barangay)}</span><span class="rating">${Number(item.rating)>0?Number(item.rating).toFixed(1):'New'} ${item.review_count?`· ${item.review_count}`:''}</span></div>
       <a class="card-title" href="/listing.html?id=${encodeURIComponent(item.id)}">${esc(item.title)}</a><div class="card-location">${esc(item.street)}, ${esc(item.barangay)}, Davao City</div>
       <div class="amenity-line"><span>✦ ${item.bedrooms||0} bed</span><span>♧ ${item.bathrooms||0} bath</span><span>♙ ${item.max_guests||1} guest${Number(item.max_guests)>1?'s':''}</span>${item.host_verified?'<span class="verified">✓ Verified Host</span>':''}</div>
-      <div class="card-bottom"><div><div class="price">${peso(item.monthly_rent)} <small>/ month</small></div>${item.host_verified?'<div class="verified">✓ Verified Host</div>':''}</div><a href="/listing.html?id=${encodeURIComponent(item.id)}" class="text-link">View place →</a></div>
+      <div class="card-bottom"><div><div class="price">${peso(item.monthly_rent)} <small>/ month</small></div>${item.host_verified?'<div class="verified">✓ Verified Host</div>':''}</div><div class="card-action-stack"><a href="/listing.html?id=${encodeURIComponent(item.id)}" class="text-link">View place →</a>${page==='explore'?`<button type="button" class="compare-toggle ${state.compareListings.some(x=>x.id===item.id)?'selected':''}" data-action="compare-listing" data-id="${esc(item.id)}">${state.compareListings.some(x=>x.id===item.id)?'✓ Added':'＋ Compare'}</button>`:''}</div></div>
       ${availabilityMarkup(item)}</div></article>`;
   }
   function categoryChips(active='all') {
@@ -134,23 +134,106 @@
       check_in:params.get('check_in')||'',check_out:params.get('check_out')||'',guests:params.get('guests')||1,page:params.get('page')||1,
     };
   }
+  function countExploreFilters(filters) {
+    let count=0;
+    if(filters.q) count++;
+    if(filters.type!=='all') count++;
+    if(filters.barangay!=='all') count++;
+    if(Number(filters.min_price)>0||Number(filters.max_price)<25000) count++;
+    if(Number(filters.rating)>0) count++;
+    if(filters.verified_host==='1') count++;
+    if(filters.amenities) count+=filters.amenities.split(',').filter(Boolean).length;
+    if(Number(filters.guests)>1) count++;
+    if(filters.check_in&&filters.check_out) count++;
+    return count;
+  }
+  function exploreFilterChips(filters, amenityItems) {
+    const chips=[];
+    if(filters.q) chips.push(['q',filters.q,`Search: ${filters.q}`]);
+    if(filters.type!=='all') chips.push(['type',filters.type,filters.type]);
+    if(filters.barangay!=='all') chips.push(['barangay',filters.barangay,filters.barangay]);
+    if(Number(filters.min_price)>0||Number(filters.max_price)<25000) chips.push(['price','',`${peso(filters.min_price)} – ${peso(filters.max_price)}`]);
+    if(Number(filters.rating)>0) chips.push(['rating','',`${filters.rating}+ rating`]);
+    if(filters.verified_host==='1') chips.push(['verified_host','', 'Verified hosts']);
+    if(Number(filters.guests)>1) chips.push(['guests','',`${filters.guests}+ guests`]);
+    if(filters.check_in&&filters.check_out) chips.push(['dates','',`${fmtDate(filters.check_in)} – ${fmtDate(filters.check_out)}`]);
+    if(filters.amenities) filters.amenities.split(',').filter(Boolean).forEach(id=>{
+      const amenity=amenityItems.find(a=>String(a.id)===String(id));
+      chips.push(['amenities',id,amenity?.name||'Amenity']);
+    });
+    if(!chips.length) return '<span class="filter-hint">Showing all published places across Davao City.</span>';
+    return chips.map(([key,value,label])=>`<button type="button" class="active-filter-chip" data-action="remove-filter" data-filter="${esc(key)}" data-value="${esc(value)}"><span>${esc(label)}</span><b aria-hidden="true">×</b></button>`).join('');
+  }
+  function compareDockMarkup() {
+    if(!state.compareListings.length) return '';
+    return `<div class="compare-dock" id="compare-dock"><div><strong>${state.compareListings.length} of 3 places selected</strong><span>Compare rent, location and features side by side.</span></div><div class="compare-dock-actions"><button class="btn btn-outline btn-small" type="button" data-action="compare-clear">Clear</button><button class="btn btn-primary btn-small" type="button" data-action="compare-view" ${state.compareListings.length<2?'disabled':''}>Compare places</button></div></div>`;
+  }
+  function openCompareModal() {
+    if(state.compareListings.length<2){toast('Select at least two places to compare.',true);return;}
+    const rows=[
+      ['Monthly rent',x=>`${peso(x.monthly_rent)} / month`],
+      ['Property type',x=>x.property_type||'—'],
+      ['Location',x=>`${x.barangay||'—'}, Davao City`],
+      ['Bedrooms',x=>String(x.bedrooms??'—')],
+      ['Bathrooms',x=>String(x.bathrooms??'—')],
+      ['Guest capacity',x=>`${x.max_guests||1} guest(s)`],
+      ['Guest rating',x=>Number(x.rating)>0?`${Number(x.rating).toFixed(1)} / 5`:'Not rated yet'],
+      ['Host verification',x=>x.host_verified?'Verified host':'Not verified'],
+      ['Availability',x=>x.availability?.status||'Not available'],
+    ];
+    $('#modal-root').innerHTML=`<div class="modal-backdrop compare-backdrop" data-action="modal-backdrop"><div class="modal-card elegant-modal compare-modal"><div class="modal-top"><div><div class="eyebrow">SIDE-BY-SIDE</div><h2>Compare your places</h2><p class="muted">Review the details before choosing your next stay.</p></div><button class="modal-close" data-action="close-modal" aria-label="Close comparison">×</button></div><div class="compare-table-wrap"><table class="compare-table"><thead><tr><th>Details</th>${state.compareListings.map(x=>`<th><img src="${esc(imageOf(x))}" alt=""><strong>${esc(x.title)}</strong><button type="button" class="compare-remove" data-action="compare-remove" data-id="${esc(x.id)}">Remove</button></th>`).join('')}</tr></thead><tbody>${rows.map(([label,value])=>`<tr><th>${label}</th>${state.compareListings.map(x=>`<td>${esc(value(x))}</td>`).join('')}</tr>`).join('')}</tbody></table></div><div class="modal-actions"><button type="button" class="btn btn-outline" data-action="compare-clear">Clear comparison</button><button type="button" class="btn btn-primary" data-action="close-modal">Done</button></div></div></div>`;
+  }
   async function renderExplore() {
     const filters=readExploreFilters();state.selectedType=filters.type;
     const [{items:amenityItems=[]},result]=await Promise.all([api('/amenities'),loadListings({...filters,limit:12})]);
     const items=result.items||[];
     const selectedAmenities=filters.amenities?filters.amenities.split(','):[];
-    const filterPanel=`<aside class="filter-panel" id="filter-panel"><div class="filter-title">Filter places <button class="btn btn-quiet btn-small" style="float:right" data-action="filter-close">✕</button></div>
-      <form data-form="filters"><div class="filter-group"><h4>Location</h4><select name="barangay">${['all',...barangays].map(b=>`<option value="${esc(b)}" ${filters.barangay===b?'selected':''}>${b==='all'?'All barangays':esc(b)}</option>`).join('')}</select></div>
-      <div class="filter-group"><h4>Monthly price</h4><label>Minimum</label><input type="number" name="min_price" min="0" step="500" value="${esc(filters.min_price)}"><label>Maximum: ₱${esc(filters.max_price)}</label><input type="range" name="max_price" min="1000" max="30000" step="500" value="${esc(filters.max_price)}"></div>
-      <div class="filter-group"><h4>Property type</h4>${types.map(t=>`<label><input type="radio" name="type" value="${esc(t)}" ${filters.type===t?'checked':''}> ${esc(t)}</label>`).join('')}<label><input type="radio" name="type" value="all" ${filters.type==='all'?'checked':''}> Any type</label></div>
-      <div class="filter-group"><h4>Amenities</h4><div class="amenity-filter-list">${amenityItems.slice(0,20).map(a=>`<label><input type="checkbox" name="amenities" value="${esc(a.id)}" ${selectedAmenities.includes(a.id)?'checked':''}> ${esc(a.name)}</label>`).join('')}</div></div>
-      <div class="filter-group"><h4>Guest rating</h4><select name="rating"><option value="0">Any rating</option>${[3,4,4.5].map(r=>`<option value="${r}" ${Number(filters.rating)===r?'selected':''}>${r}+ stars</option>`).join('')}</select></div>
-      <div class="filter-group"><label><input type="checkbox" name="verified_host" value="1" ${filters.verified_host==='1'?'checked':''}> Verified host only</label></div>
-      <button class="btn btn-primary btn-block">Apply filters</button></form></aside>`;
-    $('#app').innerHTML=`<div class="container"><div class="page-heading"><div class="eyebrow" style="color:var(--teal)">BOARDz COLLECTION</div><h1>Explore places in Davao City</h1><p>Compare monthly rent, location, amenities, and availability before you reserve.</p></div>${verifyBanner()}${categoryChips(filters.type)}
-      <div class="results-layout">${filterPanel}<section><div class="results-toolbar"><div class="results-count">${result.total} places found</div><div style="display:flex;gap:8px;align-items:center"><button class="btn btn-outline btn-small mobile-filter-btn" data-action="filter-open">☷ Filters</button><label class="inline-note">Sort by <select class="sort-select" data-change="sort"><option value="recommended" ${filters.sort==='recommended'?'selected':''}>Recommended</option><option value="price_asc" ${filters.sort==='price_asc'?'selected':''}>Price low → high</option><option value="top_rated" ${filters.sort==='top_rated'?'selected':''}>Top rated</option><option value="newest" ${filters.sort==='newest'?'selected':''}>Newest</option></select></label></div></div>
-      <div class="listing-grid">${items.length?items.map(listingCard).join(''):'<div class="empty-state" style="grid-column:1/-1"><div class="empty-icon">⌂</div><h3>No places match those filters</h3><p>Try another barangay, a wider budget, or different dates.</p><a class="btn btn-outline" href="/explore.html">Clear filters</a></div>'}</div>
-      ${result.pages>1?`<div style="display:flex;justify-content:center;gap:8px;margin:24px 0">${Array.from({length:result.pages},(_,i)=>`<button class="btn ${result.page===i+1?'btn-primary':'btn-outline'} btn-small" data-action="page" data-page="${i+1}">${i+1}</button>`).join('')}</div>`:''}</section></div></div>`;
+    const activeCount=countExploreFilters(filters);
+    const priceMin=Math.max(0,Number(filters.min_price)||0);
+    const priceMax=Math.max(priceMin+500,Number(filters.max_price)||25000);
+    const filterPanel=`<aside class="filter-panel" id="filter-panel" aria-label="Filter places">
+      <div class="filter-panel-header"><div><span class="filter-kicker">REFINE YOUR SEARCH</span><h2>Filter places <span class="filter-count-badge">${activeCount}</span></h2><p>Find a place that fits your budget and routine.</p></div><button type="button" class="filter-close" data-action="filter-close" aria-label="Close filters">×</button></div>
+      <form data-form="filters" class="filter-form"><input type="hidden" name="sort" value="${esc(filters.sort)}">
+        <div class="filter-panel-scroll">
+          <div class="filter-group filter-keyword"><h4>Search by name or landmark</h4><div class="filter-search-wrap"><span aria-hidden="true">⌕</span><input type="search" name="q" value="${esc(filters.q)}" placeholder="USEP, Abreeza, Ecoland…" autocomplete="off"></div></div>
+          <div class="filter-group"><h4>Location</h4><select name="barangay" class="filter-select">${['all',...barangays].map(b=>`<option value="${esc(b)}" ${filters.barangay===b?'selected':''}>${b==='all'?'All barangays':esc(b)}</option>`).join('')}</select></div>
+          <div class="filter-group"><div class="filter-group-heading"><h4>Monthly price</h4><span class="filter-group-note">PHP / month</span></div>
+            <div class="price-input-grid"><label>Minimum <span class="currency-input"><b>₱</b><input type="number" name="min_price" data-price-number="min" min="0" max="30000" step="500" value="${priceMin}"></span></label><label>Maximum <span class="currency-input"><b>₱</b><input type="number" name="max_price" data-price-number="max" min="500" max="30000" step="500" value="${priceMax}"></span></label></div>
+            <div class="price-range-controls"><input type="range" min="0" max="30000" step="500" value="${priceMin}" data-price-range="min" aria-label="Minimum monthly price"><input type="range" min="500" max="30000" step="500" value="${priceMax}" data-price-range="max" aria-label="Maximum monthly price"></div>
+            <div class="price-range-caption"><span>₱0</span><strong id="price-range-label">${peso(priceMin)} – ${priceMax>=30000?'₱30,000+':peso(priceMax)}</strong><span>₱30k+</span></div>
+          </div>
+          <div class="filter-group"><div class="filter-group-heading"><h4>Property type</h4><span class="filter-group-note">Choose one</span></div><div class="property-type-options">${types.map(t=>`<label class="property-type-option ${filters.type===t?'selected':''}"><input type="radio" name="type" value="${esc(t)}" ${filters.type===t?'checked':''}><span>${esc(t)}</span></label>`).join('')}<label class="property-type-option ${filters.type==='all'?'selected':''}"><input type="radio" name="type" value="all" ${filters.type==='all'?'checked':''}><span>Any type</span></label></div></div>
+          <div class="filter-group"><h4>Guests</h4><select name="guests" class="filter-select">${[1,2,3,4,5,6,7,8].map(n=>`<option value="${n}" ${Number(filters.guests)===n?'selected':''}>${n===1?'1 guest':`${n}+ guests`}</option>`).join('')}</select></div>
+          <div class="filter-group"><h4>Availability dates</h4><div class="date-filter-grid"><label>Check-in<input type="date" name="check_in" min="${today()}" value="${esc(filters.check_in)}"></label><label>Check-out<input type="date" name="check_out" min="${filters.check_in||today()}" value="${esc(filters.check_out)}"></label></div><p class="filter-helper">Choose both dates to hide places already reserved for that period.</p></div>
+          <div class="filter-group"><div class="filter-group-heading"><h4>Amenities</h4><span class="filter-group-note">Select any</span></div><div class="amenity-filter-list">${amenityItems.slice(0,20).map(a=>`<label class="amenity-option"><input type="checkbox" name="amenities" value="${esc(a.id)}" ${selectedAmenities.includes(String(a.id))?'checked':''}><span class="amenity-check" aria-hidden="true">✓</span><span>${esc(a.name)}</span></label>`).join('')}</div></div>
+          <div class="filter-group"><h4>Guest rating</h4><select name="rating" class="filter-select"><option value="0">Any rating</option>${[3,4,4.5].map(r=>`<option value="${r}" ${Number(filters.rating)===r?'selected':''}>${r}+ stars</option>`).join('')}</select></div>
+          <label class="verified-filter"><input type="checkbox" name="verified_host" value="1" ${filters.verified_host==='1'?'checked':''}><span><strong>Verified hosts only</strong><small>Show listings from ID-verified hosts</small></span><i aria-hidden="true">✓</i></label>
+        </div>
+        <div class="filter-panel-footer"><button class="filter-clear-button" type="button" data-action="clear-filters">Clear all</button><button class="btn btn-primary" type="submit">Show places</button></div>
+      </form>
+    </aside><button type="button" class="filter-backdrop" data-action="filter-close" aria-label="Close filters"></button>`;
+    const quickFilters=`<div class="quick-filter-row" aria-label="Popular filters"><span class="quick-filter-label">Quick picks</span><button type="button" class="quick-filter" data-action="quick-filter" data-quick="budget">Under ₱5,000</button><button type="button" class="quick-filter" data-action="quick-filter" data-quick="verified">Verified hosts</button><button type="button" class="quick-filter" data-action="quick-filter" data-quick="students">Student-friendly</button><button type="button" class="quick-filter" data-action="quick-filter" data-quick="family">Family stays</button></div>`;
+    const showingStart=items.length?(Number(result.page||1)-1)*12+1:0;
+    const showingEnd=(Number(result.page||1)-1)*12+items.length;
+    $('#app').innerHTML=`<div class="container explore-page"><div class="explore-intro"><div class="eyebrow">BOARDz COLLECTION</div><h1>Find your place in Davao.</h1><p>Thoughtfully selected rooms, bedspaces and homes. Find the right fit for your next chapter.</p></div>${verifyBanner()}<div class="explore-category-wrap">${categoryChips(filters.type)}</div>${quickFilters}
+      <div class="explore-toolbar"><div class="explore-result-copy"><strong>${Number(result.total).toLocaleString('en-PH')} places found</strong><span>${items.length?`Showing ${showingStart}–${showingEnd} of ${Number(result.total).toLocaleString('en-PH')}`:'Try adjusting your filters to see more places.'}</span></div><div class="explore-toolbar-actions"><button type="button" class="filter-open-button" data-action="filter-open" aria-controls="filter-panel"><span aria-hidden="true">☷</span> Filters ${activeCount?`<b>${activeCount}</b>`:''}</button><label class="sort-control"><span>Sort by</span><select class="sort-select" data-change="sort"><option value="recommended" ${filters.sort==='recommended'?'selected':''}>Recommended</option><option value="price_asc" ${filters.sort==='price_asc'?'selected':''}>Price: low to high</option><option value="price_desc" ${filters.sort==='price_desc'?'selected':''}>Price: high to low</option><option value="top_rated" ${filters.sort==='top_rated'?'selected':''}>Top rated</option><option value="newest" ${filters.sort==='newest'?'selected':''}>Newest</option></select></label></div></div>
+      <div class="active-filters-row">${exploreFilterChips(filters,amenityItems)}</div>
+      <div class="results-layout explore-results-layout">${filterPanel}<section class="explore-results"><div class="listing-grid">${items.length?items.map(listingCard).join(''):'<div class="empty-state explore-empty" style="grid-column:1/-1"><div class="empty-icon">⌕</div><h3>No places match those filters</h3><p>Try widening your budget, choosing another barangay, or clearing a filter.</p><button type="button" class="btn btn-outline" data-action="clear-filters">Clear all filters</button></div>'}</div>
+      ${result.pages>1?`<div class="pagination"><span>Page ${result.page} of ${result.pages}</span><div><button class="btn btn-outline btn-small" data-action="page" data-page="${Math.max(1,Number(result.page)-1)}" ${Number(result.page)<=1?'disabled':''}>← Previous</button><button class="btn btn-outline btn-small" data-action="page" data-page="${Math.min(result.pages,Number(result.page)+1)}" ${Number(result.page)>=result.pages?'disabled':''}>Next →</button></div></div>`:''}<div id="compare-dock-root">${compareDockMarkup()}</div></section></div></div>`;
+    syncPriceControls($('#filter-panel form'));
+  }
+  function syncPriceControls(form, source='') {
+    if(!form) return;
+    const minNumber=$('[data-price-number="min"]',form),maxNumber=$('[data-price-number="max"]',form);
+    const minRange=$('[data-price-range="min"]',form),maxRange=$('[data-price-range="max"]',form);
+    if(!minNumber||!maxNumber||!minRange||!maxRange) return;
+    let min=Math.max(0,Math.min(30000,Number(minNumber.value)||0));
+    let max=Math.max(500,Math.min(30000,Number(maxNumber.value)||25000));
+    if(min>=max){if(source==='min'){max=Math.min(30000,min+500);maxNumber.value=max;}else{min=Math.max(0,max-500);minNumber.value=min;}}
+    minNumber.value=min;maxNumber.value=max;minRange.value=min;maxRange.value=max;
+    const label=$('#price-range-label',form);if(label)label.textContent=`${peso(min)} – ${max>=30000?'₱30,000+':peso(max)}`;
+    form.style.setProperty('--price-min',`${min/30000*100}%`);
+    form.style.setProperty('--price-max',`${max/30000*100}%`);
   }
   async function renderListing() {
     const id=params.get('id');if(!id){$('#app').innerHTML='<div class="container section"><div class="empty-state"><h3>Choose a listing to view</h3><a href="/explore.html" class="btn btn-primary">Explore places</a></div></div>';return;}
@@ -320,7 +403,7 @@
   async function handleSubmit(form) {
     const kind=form.dataset.form;const fd=new FormData(form);
     if(kind==='search'){const values=Object.fromEntries(fd.entries());navigateExplore(values);return;}
-    if(kind==='filters'){const values=Object.fromEntries(fd.entries());values.amenities=fd.getAll('amenities').join(',');navigateExplore({...values,verified_host:fd.has('verified_host')?'1':'',page:1});return;}
+    if(kind==='filters'){const values=Object.fromEntries(fd.entries());values.amenities=fd.getAll('amenities').join(',');values.verified_host=fd.has('verified_host')?'1':'';if(values.check_in&&!values.check_out)throw new Error('Choose a check-out date to filter availability.');if(values.check_out&&!values.check_in)throw new Error('Choose a check-in date to filter availability.');if(values.check_in&&values.check_out&&values.check_out<=values.check_in)throw new Error('Check-out must be after check-in.');navigateExplore({...values,page:1});return;}
     if(kind==='login'||kind==='login-modal'){
       const data=await post('/auth/login',{email:fd.get('email'),password:fd.get('password')});state.user=data.user;state.csrf=data.csrf||state.csrf;toast('Welcome back!');if(kind==='login-modal')$('#modal-root').innerHTML='';location.href='/explore.html';return;
     }
@@ -417,7 +500,7 @@
     if(action==='retry'){await init();return;}
     if(action==='toggle-password'){const input=document.getElementById(el.dataset.target);if(input){const show=input.type==='password';input.type=show?'text':'password';el.textContent=show?'Hide':'Show';el.setAttribute('aria-label',show?'Hide password':'Show password');}return;}
     if(action==='mobile-menu'){state.mobileNav=!state.mobileNav;renderHeader();return;}
-    if(action==='category'){navigateExplore({type:el.dataset.type==='all'?'all':el.dataset.type});return;}
+    if(action==='category'){const f=readExploreFilters();navigateExplore({...f,type:el.dataset.type==='all'?'all':el.dataset.type,page:1});return;}
     if(action==='toggle-availability'){const box=el.nextElementSibling;box.classList.toggle('open');el.setAttribute('aria-expanded',box.classList.contains('open')?'true':'false');el.querySelector('span').textContent=box.classList.contains('open')?'−':'＋';return;}
     if(action==='favorite'){
       if(!state.user){authModal();return;}
@@ -427,8 +510,39 @@
     if(action==='close-modal'){$('#modal-root').innerHTML='';return;}
     if(action==='modal-backdrop'&&event.target===el){$('#modal-root').innerHTML='';return;}
     if(action==='logout'){try{await post('/auth/logout',{});}catch{}state.user=null;location.href='/';return;}
-    if(action==='filter-open'){$('#filter-panel')?.classList.add('mobile-open');return;}
-    if(action==='filter-close'){$('#filter-panel')?.classList.remove('mobile-open');return;}
+    if(action==='filter-open'){$('#filter-panel')?.classList.add('mobile-open');$('.filter-backdrop')?.classList.add('visible');document.body.classList.add('filter-lock');return;}
+    if(action==='filter-close'){$('#filter-panel')?.classList.remove('mobile-open');$('.filter-backdrop')?.classList.remove('visible');document.body.classList.remove('filter-lock');return;}
+    if(action==='clear-filters'){navigateExplore({});return;}
+    if(action==='remove-filter'){
+      const f=readExploreFilters(),key=el.dataset.filter,value=el.dataset.value;
+      if(key==='amenities')f.amenities=f.amenities.split(',').filter(x=>x!==value).join(',');
+      else if(key==='price'){f.min_price=0;f.max_price=25000;}
+      else if(key==='dates'){f.check_in='';f.check_out='';}
+      else if(key==='verified_host')f.verified_host='';
+      else if(key==='rating')f.rating=0;
+      else if(key==='guests')f.guests=1;
+      else if(key==='q')f.q='';
+      else f[key]=key==='type'?'all':'all';
+      navigateExplore({...f,page:1});return;
+    }
+    if(action==='quick-filter'){
+      const f={...readExploreFilters(),page:1};
+      if(el.dataset.quick==='budget'){f.min_price=0;f.max_price=5000;f.type='all';}
+      if(el.dataset.quick==='verified'){f.verified_host='1';}
+      if(el.dataset.quick==='students'){f.q='USEP';f.max_price=8000;f.type='all';}
+      if(el.dataset.quick==='family'){f.guests=2;f.type='all';}
+      navigateExplore(f);return;
+    }
+    if(action==='compare-listing'){
+      const existing=state.compareListings.findIndex(x=>x.id===id);
+      if(existing>=0){state.compareListings.splice(existing,1);toast('Removed from comparison.');}
+      else {const item=state.listings.find(x=>x.id===id);if(!item){toast('Refresh the results and try again.',true);return;}if(state.compareListings.length>=3){toast('Compare up to three places at a time.',true);return;}state.compareListings.push(item);toast('Added to comparison.');}
+      const button=$(`[data-action="compare-listing"][data-id="${CSS.escape(id)}"]`);if(button){const added=state.compareListings.some(x=>x.id===id);button.classList.toggle('selected',added);button.textContent=added?'✓ Added':'＋ Compare';}
+      const dockRoot=$('#compare-dock-root');if(dockRoot)dockRoot.innerHTML=compareDockMarkup();return;
+    }
+    if(action==='compare-view'){openCompareModal();return;}
+    if(action==='compare-clear') {state.compareListings=[];$('#modal-root').innerHTML='';const dockRoot=$('#compare-dock-root');if(dockRoot)dockRoot.innerHTML='';$$('[data-action="compare-listing"]').forEach(button=>{button.classList.remove('selected');button.textContent='＋ Compare';});return;}
+    if(action==='compare-remove'){state.compareListings=state.compareListings.filter(x=>x.id!==id);const selected=state.compareListings.some(x=>x.id===id);const cardButton=$(`[data-action="compare-listing"][data-id="${CSS.escape(id)}"]`);if(cardButton){cardButton.classList.toggle('selected',selected);cardButton.textContent=selected?'✓ Added':'＋ Compare';}if(state.compareListings.length>=2)openCompareModal();else{$('#modal-root').innerHTML='';const dockRoot=$('#compare-dock-root');if(dockRoot)dockRoot.innerHTML=compareDockMarkup();}return;}
     if(action==='page'){const f=readExploreFilters();navigateExplore({...f,page:el.dataset.page});return;}
     if(action==='trip-tab'){state.tripTab=el.dataset.tab;await renderTrips();return;}
     if(action==='admin-tab'){state.adminTab=el.dataset.tab;await renderAdmin();return;}
@@ -468,7 +582,9 @@
     try{await handleSubmit(form);}catch(e){toast(e.message||'Something went wrong.',true);}finally{if(submit&&submit.isConnected){submit.disabled=false;submit.textContent=submit.dataset.oldText||'Submit';}}
   });
   document.addEventListener('click',event=>{const el=event.target.closest('[data-action]');if(!el)return;clickAction(el,event).catch(e=>toast(e.message,true));});
-  document.addEventListener('change',event=>{const el=event.target.closest('[data-change],#payment-method');if(el)handleChange(el).catch(e=>toast(e.message,true));});
+  document.addEventListener('change',event=>{const el=event.target.closest('[data-change],#payment-method,[data-price-number]');if(!el)return;if(el.dataset.change||el.id==='payment-method')handleChange(el).catch(e=>toast(e.message,true));if(el.matches('[data-price-number]'))syncPriceControls(el.closest('form'),el.dataset.priceNumber);});
+  document.addEventListener('input',event=>{const el=event.target.closest('[data-price-range],[data-price-number]');if(el)syncPriceControls(el.closest('form'),el.dataset.priceRange||el.dataset.priceNumber||'');});
+  document.addEventListener('keydown',event=>{if(event.key==='Escape'&&$('#filter-panel.mobile-open')){ $('#filter-panel').classList.remove('mobile-open');$('.filter-backdrop')?.classList.remove('visible');document.body.classList.remove('filter-lock'); }});
 
   async function init() {
     $('#app').innerHTML='<div class="page-loading"><span class="spinner"></span><p>Connecting securely to BOARDz…</p></div>';

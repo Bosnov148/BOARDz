@@ -23,6 +23,14 @@ BOARDz is a responsive rental discovery and reservation platform for bedspaces, 
 - The first uploaded property photo becomes the cover. The detail gallery adapts to the actual photo count (one to five preview tiles plus a count overlay when more images exist) and opens the complete gallery in a lightbox.
 - Favorites, My Trips, messages, reservation management, simulated online payments, COD receipts, and post-stay reviews.
 
+### Interactive Explore experience
+
+- Explore has a sticky desktop filter sidebar and a mobile bottom-sheet filter panel with backdrop, scrollable content, Escape-to-close, and persistent filter actions.
+- Filters include name/landmark search, barangay, synchronized minimum/maximum rent inputs and range sliders, property type, guest capacity, check-in/check-out availability, amenities, rating, and verified hosts.
+- Result counts, showing ranges, pagination, sort order, active removable filter chips, and Clear all reflect the current query. Quick picks include Under ₱5,000, Verified hosts, Student-friendly, and Family stays.
+- Users can compare up to three current results side by side. Comparison is temporary client-side state; it is not saved as a favorite or database record.
+- This refresh uses the existing `GET /api/listings` query parameters and requires no schema migration. See [`docs/EXPLORE_UI_GUIDE.md`](docs/EXPLORE_UI_GUIDE.md) for behavior and verification details.
+
 ### Messaging model
 
 The database uses `message_threads` and `messages`:

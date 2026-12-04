@@ -27,6 +27,12 @@ The legacy prototype used a single HTML page, `style.css`, 13 vanilla JavaScript
 - Simulated GCash/Maya/PayPal sandbox payment, COD, payment references, and printable receipts.
 - My Trips, Saved, listing-based renter–host messages before or after reservation, an admin support inbox, host dashboard, admin dashboard, database-triggered reservation status audit, and optional service-request table/API.
 
+### Explore interface and interaction design
+
+The Explore screen uses the BOARDz editorial palette and a responsive filter system. On desktop, filters are displayed in a sticky sidebar; on mobile, the same form becomes a bottom sheet with a backdrop, a scrollable body, Escape/backdrop closing, and a fixed action footer. Search, barangay, price range, property type, guest capacity, stay dates, amenities, rating, verified-host filtering, sorting, result counts, removable chips, and pagination are connected to the existing PHP listing API. Price inputs and dual sliders synchronize while the user adjusts them. Quick-pick presets help users narrow results by budget, verified hosts, student-oriented searches, or guest capacity.
+
+Explore cards also include an optional comparison selection. A user can compare up to three current results in a side-by-side modal covering rent, type, location, bedrooms, bathrooms, guest capacity, rating, host verification, and availability. This comparison is temporary browser state and is not persisted in PostgreSQL. The interaction details and exact tested breakpoints are documented in [`EXPLORE_UI_GUIDE.md`](EXPLORE_UI_GUIDE.md).
+
 ## 2. Roles and authorization
 
 | Role | Explore | Reserve / pay / cancel own | Message / favorite / review | Manage own listings / incoming reservations | Verify IDs / manage all |
@@ -243,6 +249,12 @@ After deployment and after signing in as admin:
 | T33 | Attempt an 11th listing photo | Frontend/API/database guard rejects the upload |
 | T34 | Remove current cover photo while other photos remain | The next image becomes the cover |
 | T35 | Run reset script after backup and reviewing admin candidate | Exactly one active admin remains; no listings, reservations, messages, or demo transaction records; 20 amenities remain |
+| T36 | Open Explore at 360 px, 768 px, and 1280 px | Layout adapts without horizontal page overflow; desktop shows sidebar and mobile exposes the filter-sheet button |
+| T37 | Open mobile filters, scroll, close by button/backdrop/Escape | Bottom sheet opens above backdrop, filter content scrolls, and background scrolling is restored after closing |
+| T38 | Change minimum/maximum price using number fields and sliders | Both controls stay synchronized; Show places submits the selected price bounds |
+| T39 | Apply a filter, remove one active chip, then Clear all | Listing query and visible filter chips reflect each change |
+| T40 | Use quick picks and sort options | Under ₱5,000, Verified hosts, Student-friendly, Family stays and sort choices update the query/result set |
+| T41 | Select two or three listings and open Compare places | Side-by-side comparison shows the selected listings; a fourth selection is prevented |
 
 ## 10. Screenshot checklist for final submission
 
@@ -250,6 +262,8 @@ Capture real deployed screenshots (do not use mockups as proof of backend behavi
 
 1. Home hero with search and category chips.
 2. Explore results with filters and sort dropdown.
+2a. Mobile Explore filter sheet open, showing filter controls and bottom actions.
+2b. Active filter chips and the Compare places panel with two or three listings selected.
 3. Listing detail gallery, amenities, host badge, and rating.
 4. Booked availability bar collapsed and expanded showing next available date.
 5. Checkout steps with price summary and On Hold countdown.
@@ -338,3 +352,8 @@ The later implementation package adds thread-based listing and support conversat
 ## Registration without email OTP
 
 The current BOARDz build does not send email verification codes. `POST /api/auth/register` validates registration data, hashes the password with `password_hash()`, validates/uploads the ID photo and selfie into private Supabase Storage, inserts the user and ID-verification rows in a transaction, and starts the session. New registrations remain `Pending Verification` until Admin approval. This means the email address itself is not independently verified. The payment sandbox still uses its separate demo OTP `123456`; that code is not sent by email.
+
+
+## Interactive Explore refresh
+
+The Explore UI has an additional responsive interaction layer: desktop sticky filters, a mobile bottom-sheet filter panel, synchronized rent inputs/sliders, removable active filter chips, quick-pick filters, result counts, sorting, pagination, and temporary comparison of up to three listings. It uses the existing listings API query parameters and does not require a database migration. See `EXPLORE_UI_GUIDE.md`. Local UI checks use a mock API; live filtering must still be verified against the deployed Supabase/Vercel environment.
