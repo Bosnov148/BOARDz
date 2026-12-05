@@ -32,7 +32,9 @@ In Supabase → SQL Editor, run these four files, one at a time and in this exac
 
 For a brand-new database, do not run `upgrade_messaging_photos_triggers.sql`, `remove_email_otp.sql`, `reset_precheck_keep_admin.sql`, or `reset_demo_data_keep_admin.sql`.
 
-The fresh schema already includes messaging threads, reservation audit triggers, timestamps, message activity, and the 10-photo limit trigger. Registration email OTP is not included.
+The fresh schema already includes messaging threads, reservation audit triggers, timestamps, message activity, the 10-photo limit trigger, notifications, listing reports, and listing view metrics. Registration email OTP is not included.
+
+For an existing database created from an earlier BOARDz schema, back it up and run `supabase/upgrade_notifications_reports_analytics.sql` once. Do not run that migration on a fresh database created from the current `schema.sql`.
 
 Verify seed data in SQL Editor:
 
@@ -101,6 +103,10 @@ See `docs/INITIAL_ADMIN_ACCOUNT.md` for the admin, demo host, and demo renter cr
 4. Confirm the API returns HTTP 201 and the user appears in Admin → Users.
 5. Confirm the ID submission appears in Admin → Verifications.
 6. Approve the ID and test renter/host messaging, 10-photo upload, reservation, and trigger audit.
+7. Test the header notification control after a message or reservation event.
+8. Submit a listing report and review it in Admin → Reports.
+9. Check host analytics after generating listing views, inquiries, reservations, and a simulated paid transaction.
+10. Review the Privacy, Terms, and Rental Guidelines pages. They are starter drafts and must be completed and reviewed before public launch.
 
 The health endpoint checks configuration and database reachability; it does not prove a file upload works. Test a real registration/photo upload separately.
 
