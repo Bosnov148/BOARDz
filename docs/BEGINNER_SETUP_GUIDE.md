@@ -125,6 +125,10 @@ Do not commit `.env` or credentials.
 5. Registration should return HTTP 201 JSON without sending any email code. The new account should be `Pending Verification`.
 6. As Admin, open Verifications and approve the ID.
 7. Test pre-booking renter-to-host messages, support inbox, property photo upload (1–10), booking, simulated payment, and trigger status history.
+8. Test the notification bell using a second account: send a message or create/update a reservation, then check the recipient's notification list.
+9. Submit a test listing report from a verified account and review it in Admin → Reports.
+10. Open the host dashboard and confirm listing views, inquiries, and payment totals appear after test activity.
+11. Open the Privacy, Terms, and Rental Guidelines footer pages. Review and complete all policy drafts before public launch.
 
 ## How registration works now
 
@@ -139,3 +143,7 @@ The simulated payment checkout still shows the sandbox payment code `123456`. Th
 ## Existing database that already has email OTP
 
 If you previously ran the old email-OTP schema, deploy the new code and then run `supabase/remove_email_otp.sql` in Supabase during a maintenance window. It removes the old OTP table and `email_verified_at` column. Do not run it on a fresh database made from the updated schema.
+
+## New feature migration for an existing Supabase database
+
+If your current Supabase database was created before the notifications/reports/analytics upgrade, back it up first. Run `supabase/upgrade_notifications_reports_analytics.sql` once in the Supabase SQL Editor using the project connected to this Vercel deployment. This adds notification and report tables, listing view counts, and database triggers. It does not delete existing users, listings, reservations, or messages. For a brand-new database created from the current `schema.sql`, do not run this migration because those objects are already included.
