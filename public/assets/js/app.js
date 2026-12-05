@@ -56,7 +56,10 @@
     if(state.user?.role==='host'||isAdmin) nav.push(['Host',pageUrl('host'),page==='host']);
     if(isAdmin) nav.push(['Admin',pageUrl('admin'),page==='admin']);
     $('#site-header').innerHTML=`<div class="header-inner">
-      <a class="brand" href="/"><span class="brand-mark">B</span><span class="brand-word">BOARD<span>z</span></span></a>
+      <a class="brand" href="/" aria-label="BOARDz Home">
+  <img class="brand-logo" src="/assets/images/boardz_logo.png" alt="">
+  <img class="brand-wordmark" src="/assets/images/boardz_landscape.png" alt="BOARDz">
+</a>
       <nav class="main-nav ${state.mobileNav?'open':''}" aria-label="Main navigation">${nav.map(([label,url,active])=>`<a href="${url}" class="${active?'active':''}">${label}</a>`).join('')}</nav>
       <button class="mobile-menu" aria-label="Toggle menu" data-action="mobile-menu">☰</button>
       <div class="header-actions">${state.user?`<span class="user-label">${esc(state.user.full_name.split(' ')[0])}${state.user.verification_status==='Verified'?' ✓':''}</span><button class="btn btn-outline btn-small" data-action="logout">Log out</button>`:`<a class="btn btn-quiet btn-small" href="/auth.html">Log in</a><a class="btn btn-primary btn-small" href="/auth.html?mode=register">Sign up</a>`}</div>

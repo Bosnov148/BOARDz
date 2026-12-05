@@ -192,5 +192,39 @@ h1{color:var(--navy);font-weight:700}
   .compare-dock-actions .btn{padding:7px 9px;min-height:34px;font-size:9px}
   .compare-table thead img{height:75px}
 }
+/* BOARDz custom image branding */
+.brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    text-decoration: none;
+}
+
+.brand-logo {
+    width: 40px;
+    height: 40px;
+    object-fit: contain;
+    display: block;
+    flex-shrink: 0;
+}
+
+.brand-wordmark {
+    width: 140px;
+    height: 38px;
+    object-fit: contain;
+    display: block;
+}
+
+@media (max-width: 640px) {
+    .brand-logo {
+        width: 34px;
+        height: 34px;
+    }
+
+    .brand-wordmark {
+        width: 115px;
+        height: 32px;
+    }
+}
 @media(max-width:390px){.explore-intro h1{font-size:29px}.sort-control select{min-width:112px}.price-input-grid{gap:7px}.filter-panel-scroll{padding:0 15px}}
 @media(max-width:760px){.filter-panel.mobile-open{z-index:91}}
