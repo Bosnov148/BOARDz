@@ -20,6 +20,8 @@ BEGIN
   END IF;
 
   -- A single retained administrator is the only account that survives this reset.
+  DELETE FROM public.notifications;
+  DELETE FROM public.listing_reports;
   DELETE FROM public.service_requests;
   DELETE FROM public.receipts;
   DELETE FROM public.payments;
