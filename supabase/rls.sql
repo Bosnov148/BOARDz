@@ -6,7 +6,7 @@ BEGIN
   FOREACH tbl IN ARRAY ARRAY[
     'sequences','users','id_verifications','listings','listing_photos','amenities','listing_amenities',
     'reservations','reservation_status_log','payments','receipts','reviews','favorites','message_threads','messages',
-    'service_requests','login_attempts','php_sessions'
+    'service_requests','login_attempts','php_sessions','notifications','listing_reports'
   ] LOOP
     EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', tbl);
     EXECUTE format('ALTER TABLE public.%I FORCE ROW LEVEL SECURITY', tbl);

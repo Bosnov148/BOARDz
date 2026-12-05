@@ -21,7 +21,8 @@ BOARDz is a responsive rental discovery and reservation platform for bedspaces, 
 - Verified renters may contact a listing host **before reserving**. Unverified accounts can explore but cannot send member messages, reserve, publish listings, or perform other verified actions.
 - Verified hosts can create and manage their own listings, upload up to **10 JPG/PNG images per listing** (maximum 3 MB each), remove images, and view their reservation requests. The seed includes two clearly named DEMO host profiles with four illustrative Davao listings so the Explore and host dashboards are not empty on first install.
 - The first uploaded property photo becomes the cover. The detail gallery adapts to the actual photo count (one to five preview tiles plus a count overlay when more images exist) and opens the complete gallery in a lightbox.
-- Favorites, My Trips, messages, reservation management, simulated online payments, COD receipts, and post-stay reviews.
+- Favorites, My Trips, messages, in-app notification center, reservation management, simulated online payments, COD receipts, and post-stay reviews.
+- Members can report suspicious listings; administrators review reports in the moderation queue. Listing details include an approximate-area Google Maps search link (not a precise pin).
 
 ### Interactive Explore experience
 
@@ -29,6 +30,7 @@ BOARDz is a responsive rental discovery and reservation platform for bedspaces, 
 - Filters include name/landmark search, barangay, synchronized minimum/maximum rent inputs and range sliders, property type, guest capacity, check-in/check-out availability, amenities, rating, and verified hosts.
 - Result counts, showing ranges, pagination, sort order, active removable filter chips, and Clear all reflect the current query. Quick picks include Under ₱5,000, Verified hosts, Student-friendly, and Family stays.
 - Users can compare up to three current results side by side. Comparison is temporary client-side state; it is not saved as a favorite or database record.
+- Listing detail pages provide an approximate Google Maps area link. Exact map pins are not displayed because listings do not currently collect verified latitude/longitude coordinates.
 - This refresh uses the existing `GET /api/listings` query parameters and requires no schema migration. See [`docs/EXPLORE_UI_GUIDE.md`](docs/EXPLORE_UI_GUIDE.md) for behavior and verification details.
 
 ### Messaging model
@@ -55,9 +57,20 @@ The database uses `message_threads` and `messages`:
 - PostgreSQL triggers automatically record reservation creation/status changes, update conversation activity timestamps on message insert, maintain `updated_at`, and enforce the ten-photo limit. PHP sets transaction-local actor and reason values for application-driven reservation changes.
 - `boardz_touch_updated_at()` maintains timestamps, `boardz_update_message_thread_activity()` updates inbox activity when a message is inserted, and `boardz_limit_listing_photos()` enforces the ten-photo listing limit at database level.
 
+### Notifications, reports, and host analytics
+
+- PostgreSQL triggers create in-app notifications for new messages and reservation creation/status changes. Members can view notifications and mark them read from the header notification control.
+- Verified members can submit one active report per listing or member. Admins can move reports through Open, Under Review, Resolved, and Dismissed and save a moderation note.
+- Published listing detail views are counted once per PHP session per listing within a 30-minute window. Host analytics show listing views, listing inquiries, reservation counts, and paid payment totals.
+- Notifications and reports are private to the PHP server-side API; Supabase anon/authenticated roles remain denied by RLS.
+
+### Policies
+
+- Draft Privacy Notice, Terms and Conditions, and Rental Guidelines pages are available in the footer. These are starter drafts and require operator/legal review and completion before public launch.
+
 ### Admin
 
-- Identity verification review, account management, listing and reservation oversight, payments, support inbox, database stack check, and double-book demonstration.
+- Identity verification review, account management, listing and reservation oversight, payments, support inbox, report moderation, database stack check, and double-book demonstration.
 - The data reset script preserves the oldest active admin account and removes demo/user-generated records. It is intentionally **not run automatically**.
 
 ## Project structure
@@ -77,6 +90,11 @@ boardz/
   supabase/storage_setup.sql         Private/public bucket setup
   supabase/upgrade_messaging_photos_triggers.sql
                                      Migration for an existing database
+  supabase/upgrade_notifications_reports_analytics.sql
+                                     Migration for notifications, reports, and view metrics
+  public/privacy.html                Draft privacy notice
+  public/terms.html                  Draft terms and conditions
+  public/rental-guidelines.html      Rental guidance
   supabase/reset_precheck_keep_admin.sql
                                      Read-only preview of the administrator to retain
   supabase/reset_demo_data_keep_admin.sql

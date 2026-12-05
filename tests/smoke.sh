@@ -8,7 +8,7 @@ if [[ -z "$BASE_URL" ]]; then
 fi
 BASE_URL="${BASE_URL%/}"
 
-for page in / /explore.html /listing.html /checkout.html /trips.html /saved.html /messages.html /host.html /admin.html /auth.html /receipt.html; do
+for page in / /explore.html /listing.html /checkout.html /trips.html /saved.html /messages.html /host.html /admin.html /auth.html /receipt.html /privacy.html /terms.html /rental-guidelines.html; do
   code="$(curl -sS -o /dev/null -w '%{http_code}' "$BASE_URL$page")"
   if [[ "$code" != "200" ]]; then
     echo "FAIL $page returned HTTP $code" >&2

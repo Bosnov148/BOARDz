@@ -161,6 +161,26 @@ function api_reservation_row(PDO $pdo, string $id): ?array
     return $result ?: null;
 }
 
+function boardz_table_exists(PDO $pdo, string $table): bool
+{
+    $allowed = ['notifications', 'listing_reports'];
+    if (!in_array($table, $allowed, true)) return false;
+    $stmt = $pdo->prepare("SELECT CASE WHEN to_regclass(:qualified_table) IS NULL THEN 0 ELSE 1 END");
+    $stmt->execute(['qualified_table' => 'public.' . $table]);
+    return (int)$stmt->fetchColumn() === 1;
+}
+
+function boardz_column_exists(PDO $pdo, string $table, string $column): bool
+{
+    if ($table !== 'listings' || $column !== 'view_count') return false;
+    $stmt = $pdo->prepare("SELECT CASE WHEN EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema='public' AND table_name=:table_name AND column_name=:column_name
+    ) THEN 1 ELSE 0 END");
+    $stmt->execute(['table_name' => $table, 'column_name' => $column]);
+    return (int)$stmt->fetchColumn() === 1;
+}
+
 try {
     // Health is deliberately independent of session initialization.
     if ($path === '/health' && $method === 'GET') {
@@ -228,6 +248,15 @@ try {
     }
     if ($path === '/auth/me' && $method === 'GET') {
         json_response(['user' => current_user($pdo), 'csrf' => csrf_token()]);
+    }
+
+    // Optional feature detection is read-only and keeps older databases compatible.
+    if ($path === '/feature-status' && $method === 'GET') {
+        json_response([
+            'notifications' => boardz_table_exists($pdo, 'notifications'),
+            'reports' => boardz_table_exists($pdo, 'listing_reports'),
+            'view_count' => boardz_column_exists($pdo, 'listings', 'view_count'),
+        ]);
     }
 
     if ($path === '/auth/register' && $method === 'POST') {
@@ -425,6 +454,10 @@ try {
         expire_holds($pdo);
         $user = current_user($pdo);
         $item = fetch_listing($pdo, $m[1]);
+        if ($item && $item['status']==='Published' && boardz_column_exists($pdo, 'listings', 'view_count') && (!isset($_SESSION['viewed_listings'][$m[1]]) || $_SESSION['viewed_listings'][$m[1]] < time()-1800)) {
+            $pdo->prepare("UPDATE listings SET view_count=view_count+1 WHERE id=:id AND status='Published'")->execute(['id'=>$m[1]]);
+            $_SESSION['viewed_listings'][$m[1]]=time();
+        }
         if (!$item && $user && ($user['role']==='admin' || (($_GET['manage'] ?? '')==='1'))) {
             $item = fetch_listing($pdo, $m[1], true);
             if ($item && $user['role']!=='admin' && $item['host_id']!==$user['id']) $item=null;
@@ -824,6 +857,98 @@ try {
         $pdo->prepare('DELETE FROM reviews WHERE id=:id')->execute(['id'=>$m[1]]);json_response(['ok'=>true]);
     }
 
+
+    // User notifications: only the signed-in recipient can read or mark them.
+    if ($path === '/notifications' && $method === 'GET') {
+        if (!boardz_table_exists($pdo, 'notifications')) json_response(['items'=>[], 'unread_count'=>0, 'available'=>false]);
+        $user = require_user($pdo);
+        $stmt = $pdo->prepare('SELECT id,notification_type,title,body,action_url,is_read,created_at FROM notifications WHERE user_id=:user ORDER BY created_at DESC LIMIT 50');
+        $stmt->execute(['user'=>$user['id']]);
+        $items = $stmt->fetchAll();
+        foreach ($items as &$item) { $item['is_read'] = in_array($item['is_read'], [true, 1, '1', 't', 'true'], true); }
+        unset($item);
+        $unread = $pdo->prepare('SELECT COUNT(*) FROM notifications WHERE user_id=:user AND is_read=FALSE');
+        $unread->execute(['user'=>$user['id']]);
+        json_response(['items'=>$items,'unread_count'=>(int)$unread->fetchColumn(),'available'=>true]);
+    }
+    if ($path === '/notifications/read-all' && $method === 'POST') {
+        if (!boardz_table_exists($pdo, 'notifications')) json_response(['error'=>'Notifications are unavailable because the optional database tables are not installed.'],503);
+        require_csrf(); $user = require_user($pdo);
+        $pdo->prepare('UPDATE notifications SET is_read=TRUE WHERE user_id=:user AND is_read=FALSE')->execute(['user'=>$user['id']]);
+        json_response(['ok'=>true]);
+    }
+    if (preg_match('#^/notifications/([A-Za-z0-9_-]+)/read$#',$path,$m) && $method==='POST') {
+        if (!boardz_table_exists($pdo, 'notifications')) json_response(['error'=>'Notifications are unavailable because the optional database tables are not installed.'],503);
+        require_csrf(); $user = require_user($pdo);
+        $stmt=$pdo->prepare('UPDATE notifications SET is_read=TRUE WHERE id=:id AND user_id=:user');
+        $stmt->execute(['id'=>$m[1],'user'=>$user['id']]);
+        json_response(['ok'=>true]);
+    }
+
+    // Member reports are private to their author and the admin moderation queue.
+    if ($path === '/reports' && $method === 'POST') {
+        if (!boardz_table_exists($pdo, 'listing_reports')) json_response(['error'=>'Reporting is unavailable because the optional database tables are not installed.'],503);
+        require_csrf(); $user = require_verified($pdo,['renter','host']);
+        $data=request_data();
+        $targetType=(string)($data['target_type']??'listing');
+        $listingId=trim((string)($data['listing_id']??''));
+        $targetUserId=trim((string)($data['user_id']??''));
+        $reason=(string)($data['reason']??'');
+        $details=trim((string)($data['details']??''));
+        $allowed=['Suspicious or scam','Misleading information','Incorrect price or availability','Inappropriate content','Harassment or unsafe behavior','Other'];
+        if(!in_array($reason,$allowed,true)||text_length($details)>1000) throw new InvalidArgumentException('Choose a report reason and keep details under 1,000 characters.');
+        if($targetType==='listing') {
+            if($listingId===''||$targetUserId!=='') throw new InvalidArgumentException('Choose a valid listing to report.');
+            $check=$pdo->prepare("SELECT id FROM listings WHERE id=:id AND status='Published' AND host_id<>:reporter");
+            $check->execute(['id'=>$listingId,'reporter'=>$user['id']]);
+            if(!$check->fetchColumn()) throw new DomainException('That listing cannot be reported.');
+            $targetUserId=null;
+        } elseif($targetType==='user') {
+            if($targetUserId===''||$listingId!=='') throw new InvalidArgumentException('Choose a valid member to report.');
+            $check=$pdo->prepare("SELECT id FROM users WHERE id=:id AND is_active=TRUE AND id<>:reporter");
+            $check->execute(['id'=>$targetUserId,'reporter'=>$user['id']]);
+            if(!$check->fetchColumn()) throw new DomainException('That member cannot be reported.');
+            $listingId=null;
+        } else throw new InvalidArgumentException('Invalid report target.');
+        $id=new_id($pdo,'report');
+        try {
+            $stmt=$pdo->prepare('INSERT INTO listing_reports(id,reporter_id,target_type,target_listing_id,target_user_id,reason,details) VALUES(:id,:reporter,:type,:listing,:target_user,:reason,:details)');
+            $stmt->execute(['id'=>$id,'reporter'=>$user['id'],'type'=>$targetType,'listing'=>$listingId,'target_user'=>$targetUserId,'reason'=>$reason,'details'=>$details]);
+        } catch (PDOException $e) {
+            if (($e->errorInfo[0]??'')==='23505') throw new DomainException('You already have an open report for this item.');
+            throw $e;
+        }
+        json_response(['id'=>$id,'message'=>'Your report was sent to the BOARDz moderation team.'],201);
+    }
+    if ($path === '/admin/reports' && $method === 'GET') {
+        if (!boardz_table_exists($pdo, 'listing_reports')) json_response(['items'=>[], 'available'=>false]);
+        require_role($pdo,['admin']);
+        $status=(string)($_GET['status']??'all');
+        $where=$status==='all'?'TRUE':'rp.status=:status';
+        $stmt=$pdo->prepare("SELECT rp.*, reporter.full_name AS reporter_name,
+            l.title AS listing_title, l.barangay,
+            target.full_name AS target_user_name
+            FROM listing_reports rp
+            INNER JOIN users reporter ON reporter.id=rp.reporter_id
+            LEFT JOIN listings l ON l.id=rp.target_listing_id
+            LEFT JOIN users target ON target.id=rp.target_user_id
+            WHERE {$where}
+            ORDER BY CASE rp.status WHEN 'Open' THEN 0 WHEN 'Under Review' THEN 1 ELSE 2 END, rp.created_at DESC
+            LIMIT 200");
+        $stmt->execute($status==='all'?[]:['status'=>$status]);
+        json_response(['items'=>$stmt->fetchAll()]);
+    }
+    if (preg_match('#^/admin/reports/([A-Za-z0-9_-]+)$#',$path,$m) && $method==='PATCH') {
+        if (!boardz_table_exists($pdo, 'listing_reports')) json_response(['error'=>'Reporting is unavailable because the optional database tables are not installed.'],503);
+        require_csrf(); $admin=require_role($pdo,['admin']); $data=request_data();
+        $status=(string)($data['status']??''); $note=trim((string)($data['admin_note']??''));
+        if(!in_array($status,['Open','Under Review','Resolved','Dismissed'],true)||text_length($note)>1000) throw new InvalidArgumentException('Choose a valid report status and keep the admin note under 1,000 characters.');
+        $stmt=$pdo->prepare("UPDATE listing_reports SET status=:status,admin_note=:note,reviewed_by=:admin,reviewed_at=NOW() WHERE id=:id");
+        $stmt->execute(['status'=>$status,'note'=>$note,'admin'=>$admin['id'],'id'=>$m[1]]);
+        if(!$stmt->rowCount()) json_response(['error'=>'Report not found.'],404);
+        json_response(['ok'=>true]);
+    }
+
     if ($path === '/amenities' && $method === 'GET') {
         $stmt=$pdo->prepare('SELECT id,name,icon,category FROM amenities ORDER BY category,name');$stmt->execute();json_response(['items'=>$stmt->fetchAll()]);
     }
@@ -849,9 +974,23 @@ try {
         expire_holds($pdo);$uid=$user['id'];
         $stats=$pdo->prepare("SELECT COUNT(*) AS listing_count, COALESCE(SUM(monthly_rent),0) AS monthly_value FROM listings WHERE host_id=:id AND status<>'Archived'");$stats->execute(['id'=>$uid]);
         $res=$pdo->prepare("SELECT COUNT(*) FILTER (WHERE status='On Hold') AS on_hold,COUNT(*) FILTER (WHERE status='Reserved') AS reserved,COUNT(*) FILTER (WHERE status='Confirmed') AS confirmed FROM reservations WHERE host_id=:id");$res->execute(['id'=>$uid]);
+        $hasViewCount = boardz_column_exists($pdo, 'listings', 'view_count');
+        $viewsExpression = $hasViewCount
+            ? "COALESCE((SELECT SUM(view_count) FROM listings WHERE host_id=:views_host AND status<>'Archived'),0)"
+            : "0";
+        $analytics=$pdo->prepare("SELECT
+            {$viewsExpression} AS listing_views,
+            (SELECT COUNT(*) FROM reservations WHERE host_id=:reservations_host) AS total_reservations,
+            (SELECT COUNT(*) FROM reservations WHERE host_id=:active_host AND status IN ('Confirmed','Reserved','On Hold')) AS active_reservations,
+            COALESCE((SELECT SUM(p.amount) FROM payments p INNER JOIN reservations r ON r.id=p.reservation_id WHERE r.host_id=:payments_host AND p.status='Paid'),0) AS paid_total,
+            (SELECT COUNT(DISTINCT m.thread_id) FROM messages m INNER JOIN listings l ON l.id=m.listing_id WHERE l.host_id=:messages_host) AS listing_inquiries");
+        $analyticsParams = ['reservations_host'=>$uid,'active_host'=>$uid,'payments_host'=>$uid,'messages_host'=>$uid];
+        if ($hasViewCount) $analyticsParams['views_host'] = $uid;
+        $analytics->execute($analyticsParams);
+        $analyticsRow=$analytics->fetch() ?: [];
         $listings=$pdo->prepare(listing_base_sql() . ' WHERE l.host_id=:id ORDER BY l.created_at DESC');$listings->execute(['id'=>$uid]);
         $reservations=$pdo->prepare("SELECT r.*,l.title AS listing_title,u.full_name AS renter_name,u.phone AS renter_phone,p.payment_method,p.status AS payment_status FROM reservations r INNER JOIN listings l ON l.id=r.listing_id INNER JOIN users u ON u.id=r.renter_id LEFT JOIN LATERAL(SELECT payment_method,status FROM payments px WHERE px.reservation_id=r.id ORDER BY px.created_at DESC LIMIT 1)p ON TRUE WHERE r.host_id=:id ORDER BY r.created_at DESC LIMIT 100");$reservations->execute(['id'=>$uid]);
-        json_response(['stats'=>$stats->fetch(),'reservation_stats'=>$res->fetch(),'listings'=>array_map('listing_shape',$listings->fetchAll()),'reservations'=>$reservations->fetchAll()]);
+        json_response(['stats'=>$stats->fetch(),'reservation_stats'=>$res->fetch(),'analytics'=>$analyticsRow,'listings'=>array_map('listing_shape',$listings->fetchAll()),'reservations'=>$reservations->fetchAll()]);
     }
 
     if ($path === '/admin/stack-check' && $method === 'GET') {
