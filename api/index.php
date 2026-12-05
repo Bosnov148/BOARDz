@@ -835,6 +835,8 @@ try {
         $stmt = $pdo->prepare('SELECT id,notification_type,title,body,action_url,is_read,created_at FROM notifications WHERE user_id=:user ORDER BY created_at DESC LIMIT 50');
         $stmt->execute(['user'=>$user['id']]);
         $items = $stmt->fetchAll();
+        foreach ($items as &$item) { $item['is_read'] = in_array($item['is_read'], [true, 1, '1', 't', 'true'], true); }
+        unset($item);
         $unread = $pdo->prepare('SELECT COUNT(*) FROM notifications WHERE user_id=:user AND is_read=FALSE');
         $unread->execute(['user'=>$user['id']]);
         json_response(['items'=>$items,'unread_count'=>(int)$unread->fetchColumn()]);
@@ -942,7 +944,7 @@ try {
             (SELECT COUNT(*) FROM reservations WHERE host_id=:reservations_host) AS total_reservations,
             (SELECT COUNT(*) FROM reservations WHERE host_id=:active_host AND status IN ('Confirmed','Reserved','On Hold')) AS active_reservations,
             COALESCE((SELECT SUM(p.amount) FROM payments p INNER JOIN reservations r ON r.id=p.reservation_id WHERE r.host_id=:payments_host AND p.status='Paid'),0) AS paid_total,
-            (SELECT COUNT(*) FROM messages m INNER JOIN listings l ON l.id=m.listing_id WHERE l.host_id=:messages_host) AS listing_inquiries");
+            (SELECT COUNT(DISTINCT m.thread_id) FROM messages m INNER JOIN listings l ON l.id=m.listing_id WHERE l.host_id=:messages_host) AS listing_inquiries");
         $analytics->execute(['views_host'=>$uid,'reservations_host'=>$uid,'active_host'=>$uid,'payments_host'=>$uid,'messages_host'=>$uid]);
         $analyticsRow=$analytics->fetch() ?: [];
         $listings=$pdo->prepare(listing_base_sql() . ' WHERE l.host_id=:id ORDER BY l.created_at DESC');$listings->execute(['id'=>$uid]);
