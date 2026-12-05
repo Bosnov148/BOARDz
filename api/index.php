@@ -937,17 +937,13 @@ try {
         expire_holds($pdo);$uid=$user['id'];
         $stats=$pdo->prepare("SELECT COUNT(*) AS listing_count, COALESCE(SUM(monthly_rent),0) AS monthly_value FROM listings WHERE host_id=:id AND status<>'Archived'");$stats->execute(['id'=>$uid]);
         $res=$pdo->prepare("SELECT COUNT(*) FILTER (WHERE status='On Hold') AS on_hold,COUNT(*) FILTER (WHERE status='Reserved') AS reserved,COUNT(*) FILTER (WHERE status='Confirmed') AS confirmed FROM reservations WHERE host_id=:id");$res->execute(['id'=>$uid]);
-        $analytics=$pdo->prepare("SELECT COALESCE(SUM(l.view_count),0) AS listing_views,
-            COUNT(DISTINCT r.id) AS total_reservations,
-            COUNT(DISTINCT CASE WHEN r.status IN ('Confirmed','Reserved','On Hold') THEN r.id END) AS active_reservations,
-            COALESCE(SUM(CASE WHEN p.status='Paid' THEN p.amount ELSE 0 END),0) AS paid_total,
-            COUNT(DISTINCT m.id) AS listing_inquiries
-            FROM listings l
-            LEFT JOIN reservations r ON r.listing_id=l.id AND r.host_id=:host
-            LEFT JOIN payments p ON p.reservation_id=r.id
-            LEFT JOIN messages m ON m.listing_id=l.id
-            WHERE l.host_id=:listing_host");
-        $analytics->execute(['host'=>$uid,'listing_host'=>$uid]);
+        $analytics=$pdo->prepare("SELECT
+            COALESCE((SELECT SUM(view_count) FROM listings WHERE host_id=:views_host AND status<>'Archived'),0) AS listing_views,
+            (SELECT COUNT(*) FROM reservations WHERE host_id=:reservations_host) AS total_reservations,
+            (SELECT COUNT(*) FROM reservations WHERE host_id=:active_host AND status IN ('Confirmed','Reserved','On Hold')) AS active_reservations,
+            COALESCE((SELECT SUM(p.amount) FROM payments p INNER JOIN reservations r ON r.id=p.reservation_id WHERE r.host_id=:payments_host AND p.status='Paid'),0) AS paid_total,
+            (SELECT COUNT(*) FROM messages m INNER JOIN listings l ON l.id=m.listing_id WHERE l.host_id=:messages_host) AS listing_inquiries");
+        $analytics->execute(['views_host'=>$uid,'reservations_host'=>$uid,'active_host'=>$uid,'payments_host'=>$uid,'messages_host'=>$uid]);
         $analyticsRow=$analytics->fetch() ?: [];
         $listings=$pdo->prepare(listing_base_sql() . ' WHERE l.host_id=:id ORDER BY l.created_at DESC');$listings->execute(['id'=>$uid]);
         $reservations=$pdo->prepare("SELECT r.*,l.title AS listing_title,u.full_name AS renter_name,u.phone AS renter_phone,p.payment_method,p.status AS payment_status FROM reservations r INNER JOIN listings l ON l.id=r.listing_id INNER JOIN users u ON u.id=r.renter_id LEFT JOIN LATERAL(SELECT payment_method,status FROM payments px WHERE px.reservation_id=r.id ORDER BY px.created_at DESC LIMIT 1)p ON TRUE WHERE r.host_id=:id ORDER BY r.created_at DESC LIMIT 100");$reservations->execute(['id'=>$uid]);
