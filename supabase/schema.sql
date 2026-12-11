@@ -1,4 +1,4 @@
--- BOARDz schema. Run in Supabase SQL Editor as project owner.
+
 CREATE EXTENSION IF NOT EXISTS btree_gist;
 
 CREATE TABLE IF NOT EXISTS sequences (
@@ -249,8 +249,7 @@ SELECT l.id AS listing_id,
 FROM listings l;
 
 
--- Automatically audit reservation status changes. PHP sets transaction-local context
--- with set_config('boardz.actor_id', ... , true) and set_config('boardz.status_reason', ... , true).
+
 CREATE OR REPLACE FUNCTION boardz_log_reservation_status()
 RETURNS TRIGGER LANGUAGE plpgsql AS $$
 DECLARE
