@@ -1,9 +1,3 @@
--- BOARDz fresh-install seed data.
--- Creates 20 amenities, one initial admin, two DEMO hosts, two DEMO renters,
--- and four sample Davao rental listings owned by the demo host accounts.
--- Demo profiles are synthetic training accounts, not real verified people.
--- Sample listing photographs are illustrative Unsplash URLs, not actual property photos.
--- Remove/change demo accounts and listings before presenting BOARDz as a live marketplace.
 
 INSERT INTO amenities (id, name, icon, category) VALUES
 ('AMT001','Wi-Fi','wifi','Connectivity'),
@@ -117,7 +111,7 @@ INSERT INTO listing_photos (id, listing_id, storage_path, alt_text, sort_order, 
 ('LPH20261204012','LST20261204004','https://images.unsplash.com/photo-1484154218962-a197022b5858?w=1200&auto=format&fit=crop&q=80','Demo apartment - kitchen',2,FALSE)
 ON CONFLICT (id) DO NOTHING;
 
--- Connect each sample listing to relevant clean amenities.
+
 INSERT INTO listing_amenities (listing_id, amenity_id) VALUES
 ('LST20261204001','AMT001'),('LST20261204001','AMT002'),('LST20261204001','AMT012'),('LST20261204001','AMT013'),('LST20261204001','AMT014'),
 ('LST20261204002','AMT001'),('LST20261204002','AMT003'),('LST20261204002','AMT005'),('LST20261204002','AMT006'),('LST20261204002','AMT015'),
@@ -125,7 +119,7 @@ INSERT INTO listing_amenities (listing_id, amenity_id) VALUES
 ('LST20261204004','AMT001'),('LST20261204004','AMT002'),('LST20261204004','AMT009'),('LST20261204004','AMT011'),('LST20261204004','AMT018')
 ON CONFLICT DO NOTHING;
 
--- Reserve ID ranges for the seeded accounts, listings, and photos.
+
 INSERT INTO sequences (sequence_key,last_value) VALUES
 ('USR20261204',5),('LST20261204',4),('LPH20261204',12)
 ON CONFLICT (sequence_key) DO UPDATE SET
