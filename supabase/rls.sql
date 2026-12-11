@@ -1,5 +1,4 @@
--- PHP connects through the Supabase session-mode pooler using server-only credentials.
--- The public anon/authenticated API is intentionally denied all table access.
+
 DO $$
 DECLARE tbl TEXT;
 BEGIN
@@ -14,4 +13,4 @@ BEGIN
   END LOOP;
 END $$;
 REVOKE ALL ON TABLE public.listing_availability FROM anon, authenticated;
--- No policies are created. RLS is deny-all for the Supabase API roles.
+
