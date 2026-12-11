@@ -483,7 +483,7 @@ try {
             $stored=upload_image($_FILES['photo']??[],'listing-photos','listings/'.$listingId);
             $photoId=new_id($pdo,'photo');
             $insert=$pdo->prepare('INSERT INTO listing_photos(id,listing_id,storage_path,alt_text,sort_order,is_cover) VALUES(:id,:listing,:path,:alt,:sort,:cover)');
-            $insert->execute(['id'=>$photoId,'listing'=>$listingId,'path'=>$stored,'alt'=>$listing['title'].' property photo','sort'=>$nextSort,'cover'=>$count===0]);
+            $insert->execute(['id'=>$photoId,'listing'=>$listingId,'path'=>$stored,'alt'=>$listing['title'].' property photo','sort'=>$nextSort,'cover'=>$count===0?'true':'false']);
             $pdo->commit();
             json_response(['id'=>$photoId,'storage_path'=>$stored,'sort_order'=>$nextSort,'is_cover'=>$count===0,'photo_count'=>$count+1],201);
         } catch(Throwable $e) {
