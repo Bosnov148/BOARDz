@@ -498,8 +498,24 @@
   function openReviewForm(id) {
     $('#modal-root').innerHTML=`<div class="modal-backdrop"><div class="modal-card"><div class="modal-top"><h2>Share your stay</h2><button class="modal-close" data-action="close-modal">×</button></div><form data-form="review" data-reservation="${esc(id)}"><label class="form-label">Rating</label><select class="form-control" name="rating"><option value="5">5 — Excellent</option><option value="4">4 — Very good</option><option value="3">3 — Good</option><option value="2">2 — Fair</option><option value="1">1 — Poor</option></select><label class="form-label">Title</label><input class="form-control" name="title" maxlength="100"><label class="form-label">Your review</label><textarea class="form-control" name="body" rows="4" required minlength="5" maxlength="1500"></textarea><button class="btn btn-primary btn-block" style="margin-top:14px">Submit review</button></form></div></div>`;
   }
+  // Shows the chosen (not yet uploaded) photos, each with a remove button.
+  function renderPhotoPreviews(input) {
+    const target=input.closest('form')?.querySelector('#new-photo-previews, #manager-photo-previews');
+    if(!target)return;
+    const files=[...(input.files||[])];
+    target.innerHTML=files.map((f,i)=>`<div class="photo-preview"><img src="${URL.createObjectURL(f)}" alt="Selected photo ${i+1}"><span>Photo ${i+1}</span><button type="button" data-action="remove-new-photo" data-index="${i}" aria-label="Remove photo ${i+1}" title="Remove this photo">×</button></div>`).join('');
+  }
   async function clickAction(el,event) {
     const action=el.dataset.action,id=el.dataset.id;
+    if(action==='remove-new-photo'){
+      const input=el.closest('form')?.querySelector('input[type="file"][data-change="photo-select"]');
+      if(!input)return;
+      const keep=new DataTransfer();
+      [...(input.files||[])].forEach((f,i)=>{if(i!==Number(el.dataset.index))keep.items.add(f);});
+      input.files=keep.files;
+      renderPhotoPreviews(input);
+      return;
+    }
     if(action==='retry'){await init();return;}
     if(action==='toggle-password'){const input=document.getElementById(el.dataset.target);if(input){const show=input.type==='password';input.type=show?'text':'password';el.textContent=show?'Hide':'Show';el.setAttribute('aria-label',show?'Hide password':'Show password');}return;}
     if(action==='mobile-menu'){state.mobileNav=!state.mobileNav;renderHeader();return;}
@@ -575,7 +591,7 @@
     if(action==='review'){openReviewForm(id);return;}
   }
   async function handleChange(el) {
-    if(el.dataset.change==='photo-select'){const files=[...(el.files||[])];const maxFiles=Number(el.dataset.maxFiles||10);if(files.length>maxFiles){toast(`Choose no more than ${maxFiles} additional image(s).`,true);el.value='';return;}if(files.some(f=>f.size>3*1024*1024)){toast('Each image must be 3 MB or smaller.',true);el.value='';return;}const target=el.closest('form')?.querySelector('#new-photo-previews, #manager-photo-previews');if(target)target.innerHTML=files.map((f,i)=>`<div class="photo-preview"><img src="${URL.createObjectURL(f)}" alt="Selected photo ${i+1}"><span>Photo ${i+1}</span></div>`).join('');return;}
+    if(el.dataset.change==='photo-select'){const files=[...(el.files||[])];const maxFiles=Number(el.dataset.maxFiles||10);if(files.length>maxFiles){toast(`Choose no more than ${maxFiles} additional image(s).`,true);el.value='';return;}if(files.some(f=>f.size>3*1024*1024)){toast('Each image must be 3 MB or smaller.',true);el.value='';return;}renderPhotoPreviews(el);return;}
     if(el.dataset.change==='sort'){const f=readExploreFilters();navigateExplore({...f,sort:el.value,page:1});return;}
     if(el.dataset.change==='user-role'){try{await patch(`/admin/users/${encodeURIComponent(el.dataset.id)}`,{role:el.value});toast('User role updated.');}catch(e){toast(e.message,true);await renderAdmin();}return;}
     if(el.id==='payment-method'){$('#online-fields')?.classList.toggle('hidden',el.value==='COD');$('#cod-fields')?.classList.toggle('hidden',el.value!=='COD');}
